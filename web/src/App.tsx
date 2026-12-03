@@ -57,7 +57,7 @@ function readStoredLangPref(): LangPref {
   } catch {
     // ignore
   }
-  return "auto";
+  return "en";
 }
 
 export default function App() {
@@ -394,9 +394,9 @@ export default function App() {
               onChange={(e) => changeLangPref(e.target.value as LangPref)}
               aria-label="Language"
             >
-              <option value="auto">Auto ({locale.toUpperCase()})</option>
-              <option value="tr">TR</option>
               <option value="en">EN</option>
+              <option value="tr">TR</option>
+              <option value="auto">Auto ({locale.toUpperCase()})</option>
             </select>
           </div>
           {isLive && (

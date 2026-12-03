@@ -493,7 +493,7 @@ class SecurityStore:
                 cur = c.execute(
                     """
                     INSERT INTO users (email, username, oauth_provider, preferred_lang, created_at, last_login_at)
-                    VALUES (?, ?, 'demo', 'auto', ?, ?)
+                    VALUES (?, ?, 'demo', 'en', ?, ?)
                     """,
                     (demo_email, demo_user, now, now),
                 )

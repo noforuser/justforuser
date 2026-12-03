@@ -95,9 +95,9 @@ export function AuthGate({
           onChange={(e) => onChangeLang(e.target.value as LangPref)}
           aria-label="Language"
         >
-          <option value="auto">{s.langAuto}</option>
-          <option value="tr">Türkçe</option>
           <option value="en">English</option>
+          <option value="tr">Türkçe</option>
+          <option value="auto">{s.langAuto}</option>
         </select>
       </div>
 
@@ -304,9 +304,9 @@ export function SecurityView({
               onChange={(e) => onChangeLang(e.target.value as LangPref)}
               title={s.langPrefLabel}
             >
-              <option value="auto">{s.langAuto}</option>
-              <option value="tr">Türkçe</option>
               <option value="en">English</option>
+              <option value="tr">Türkçe</option>
+              <option value="auto">{s.langAuto}</option>
             </select>
             <button className="btn-ghost" onClick={onLogout}>
               {s.signOut}
