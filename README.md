@@ -1,5 +1,7 @@
 # justforuser (`jfu`)
 
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/noforuser/justforuser)
+
 **Cross-Stack Blast Radius, AST Structural Twins, Tamper-Evident Audit Logs & VS Code / MCP AI Integration**
 
 `justforuser` çok katmanlı yazılım projelerinde kırılma etkisini, gizli AST kod ikizlerini ve mimari sözleşme hatalarını yakalayan; hem **Web arayüzü**, hem **CLI**, hem de **VS Code + Yapay Zeka (MCP)** içinde çalışan bir mühendislik platformudur.
