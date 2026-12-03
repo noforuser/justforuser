@@ -1,0 +1,91 @@
+{
+  "name": "justforuser-vscode",
+  "displayName": "%ext.displayName%",
+  "description": "%ext.description%",
+  "version": "0.2.0",
+  "publisher": "justforuser",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages",
+    "AI"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "tsc -p ./tsconfig.json"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "justforuser.openDashboard",
+        "title": "%cmd.openDashboard%",
+        "category": "justforuser"
+      },
+      {
+        "command": "justforuser.signIn",
+        "title": "%cmd.signIn%",
+        "category": "justforuser"
+      },
+      {
+        "command": "justforuser.signOut",
+        "title": "%cmd.signOut%",
+        "category": "justforuser"
+      },
+      {
+        "command": "justforuser.refreshAnalysis",
+        "title": "%cmd.refresh%",
+        "category": "justforuser"
+      },
+      {
+        "command": "justforuser.askAiWithImpact",
+        "title": "%cmd.askAi%",
+        "category": "justforuser"
+      }
+    ],
+    "configuration": {
+      "title": "justforuser",
+      "properties": {
+        "justforuser.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "%cfg.serverUrl%"
+        },
+        "justforuser.cliExecutable": {
+          "type": "string",
+          "default": "jfu",
+          "description": "%cfg.cliExecutable%"
+        }
+      }
+    },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "justforuser.mcpProvider",
+        "label": "justforuser Cross-Stack & Twin MCP"
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "justforuser_blast_radius",
+        "displayName": "justforuser Blast Radius & Twins",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "blastRadius",
+        "modelDescription": "Query cross-stack blast radius (DB, Backend, API, Frontend) and structural AST twins before modifying a symbol.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "Function name, API route, SQL table.column, or .env variable."
+            }
+          },
+          "required": ["target"]
+        }
+      }
+    ]
+  }
+}

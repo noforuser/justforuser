@@ -1,0 +1,173 @@
+"""End-to-end tests for engine, auth, tamper-evident audit chain, MCP server, and HTML report."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from cli.report import build_report
+from engine import analyze
+from engine.mcp_server import McpDispatcher
+from server.app import create_app
+from server.security import SecurityStore
+
+ROOT = Path(__file__).resolve().parent.parent
+DEMO = ROOT / "examples" / "demo-shop"
+
+
+def test_cross_stack_blast_radius():
+    a = analyze(DEMO)
+    res = a.impact("column:users.full_name")
+    affected_ids = {item["id"] for item in res["affected"]}
+    assert "func:backend/main.py::get_user" in affected_ids
+    assert "route:GET /api/users/{}" in affected_ids
+    assert "func:frontend/src/api.ts::fetchUser" in affected_ids
+    assert "func:frontend/src/UserCard.tsx::UserCard" in affected_ids
+
+
+def test_structural_and_cross_language_clones():
+    a = analyze(DEMO)
+    pairs = {(c.a, c.b): (c.kind, c.similarity) for c in a.graph.clones}
+    pairs.update({(c.b, c.a): (c.kind, c.similarity) for c in a.graph.clones})
+
+    py_a = "func:backend/pricing.py::calculate_total"
+    py_b = "func:backend/utils/legacy.py::compute_order_sum"
+    ts_c = "func:frontend/src/cart.ts::cartTotal"
+
+    assert pairs[(py_a, py_b)] == ("exact", 1.0)
+    assert pairs[(py_a, ts_c)][0] == "cross-language"
+    assert pairs[(py_a, ts_c)][1] >= 0.85
+
+    impact = a.impact(py_a)
+    twin_ids = {t["twin"] for t in impact["twins"]}
+    assert py_b in twin_ids
+    assert ts_c in twin_ids
+
+
+def test_warnings_and_circular_imports(tmp_path: Path):
+    a = analyze(DEMO)
+    kinds = {w.kind for w in a.graph.warnings}
+    assert "missing_endpoint" in kinds
+    assert "undefined_env" in kinds
+    assert "unused_env" in kinds
+
+    (tmp_path / "a.py").write_text("import b\ndef fa(): return 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("import a\ndef fb(): return 2\n", encoding="utf-8")
+    cyc = analyze(tmp_path)
+    assert any(w.kind == "circular_import" for w in cyc.graph.warnings)
+
+
+def test_auth_pat_and_protected_endpoints(tmp_path: Path):
+    app = create_app(DEMO, db_path=tmp_path / "sec.db", require_auth=True)
+    client = TestClient(app)
+
+    # Unauthenticated request is rejected
+    assert client.get("/api/analysis").status_code == 401
+
+    # Register initial account
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": "umut@example.com", "username": "umut", "password": "StrongPassword123!", "preferred_lang": "tr"},
+    )
+    assert reg.status_code == 200
+    assert reg.json()["user"]["username"] == "umut"
+
+    # Cookie session now grants access
+    r = client.get("/api/analysis")
+    assert r.status_code == 200
+    assert len(r.json()["nodes"]) > 15
+
+    # Generate Personal Access Token for VS Code
+    pat_res = client.post("/api/auth/tokens", json={"label": "VS Code Laptop"})
+    assert pat_res.status_code == 200
+    raw_pat = pat_res.json()["token"]
+    pat_id = pat_res.json()["id"]
+    assert raw_pat.startswith("jfu_pat_")
+
+    # Fresh client (simulating VS Code extension) authenticates via Bearer PAT
+    vscode_client = TestClient(app)
+    assert vscode_client.get("/api/analysis", headers={"Authorization": f"Bearer {raw_pat}"}).status_code == 200
+
+    # Revoking PAT immediately blocks access
+    assert client.delete(f"/api/auth/tokens/{pat_id}").status_code == 200
+    assert vscode_client.get("/api/analysis", headers={"Authorization": f"Bearer {raw_pat}"}).status_code == 401
+
+
+def test_tamper_evident_audit_hash_chain(tmp_path: Path):
+    db_file = tmp_path / "audit.db"
+    store = SecurityStore(db_path=db_file)
+    user, _tok = store.register_local(email="sec@example.com", username="secops", password="SafePassword99!")
+    store.log_event("scan.rescan", user_id=user.id, actor=user.username, meta={"password_attempt": "should_not_leak", "project": "demo"})
+
+    # Sensitive keys must be redacted
+    logs = store.list_audit_logs()
+    assert logs[0]["meta"]["password_attempt"] == "[REDACTED]"
+
+    # Chain must verify cleanly
+    check_ok = store.verify_audit_chain()
+    assert check_ok["valid"] is True
+    assert check_ok["checked_entries"] >= 2
+
+    # Simulate database attacker altering a log row
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("UPDATE audit_logs SET actor = 'attacker_forged' WHERE id = 1")
+        conn.commit()
+
+    check_bad = store.verify_audit_chain()
+    assert check_bad["valid"] is False
+    assert check_bad["broken_at_id"] == 1
+    assert check_bad["reason"] == "entry_hash_tampered"
+
+
+def test_mcp_server_jsonrpc_and_html_report(tmp_path: Path):
+    store = SecurityStore(db_path=tmp_path / "mcp.db")
+    mcp = McpDispatcher(DEMO, store=store)
+
+    init_resp = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+    assert init_resp is not None
+    assert init_resp["result"]["serverInfo"]["name"] == "justforuser"
+
+    tools_resp = mcp.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+    assert {"jfu_blast_radius", "jfu_find_twins", "jfu_scan_summary", "jfu_node_source"} <= tool_names
+
+    call_resp = mcp.handle_rpc(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "jfu_blast_radius", "arguments": {"target": "calculate_total"}}}
+    )
+    payload = json.loads(call_resp["result"]["content"][0]["text"])
+    assert payload["risk"] == "high"
+    assert len(payload["twins"]) == 2
+
+    out_html = tmp_path / "report.html"
+    build_report(analyze(DEMO), out_html)
+    assert "window.__JFU_DATA__" in out_html.read_text(encoding="utf-8")
+
+
+def test_public_demo_sandbox_and_demo_login(tmp_path: Path):
+    app = create_app(DEMO, db_path=tmp_path / "pub.db", require_auth=True, public_demo=True)
+    client = TestClient(app)
+
+    st = client.get("/api/auth/status").json()
+    assert st["public_demo"] is True
+    assert st["demo_login_enabled"] is True
+
+    # 1-click reviewer demo login succeeds and creates real audit record
+    dl = client.post("/api/auth/demo-login")
+    assert dl.status_code == 200
+    assert dl.json()["user"]["username"] == "demo-reviewer"
+
+    # Switching to allowed preset (REPO_ROOT) succeeds
+    ok_sw = client.post("/api/project", json={"path": str(ROOT)})
+    assert ok_sw.status_code == 200
+
+    # Attempting to scan arbitrary directory outside sandbox is blocked (403) and logged
+    bad_sw = client.post("/api/project", json={"path": str(tmp_path)})
+    assert bad_sw.status_code == 403
+
+    audit = client.get("/api/auth/audit").json()
+    assert audit["integrity"]["valid"] is True
+    event_types = {e["event_type"] for e in audit["entries"]}
+    assert "auth.demo_login" in event_types
+    assert "security.sandbox_blocked" in event_types

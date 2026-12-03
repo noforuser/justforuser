@@ -1,0 +1,11 @@
+{
+  "ext.displayName": "justforuser — Cross-Stack Blast Radius & AST Twins",
+  "ext.description": "Cross-layer impact analysis, structural AST clone detection, and MCP tools for VS Code AI assistants.",
+  "cmd.openDashboard": "Open Architecture & Blast Radius Map",
+  "cmd.signIn": "Sign In with Personal Access Token",
+  "cmd.signOut": "Sign Out",
+  "cmd.refresh": "Rescan Workspace Architecture",
+  "cmd.askAi": "Ask AI Assistant with Blast Radius Context",
+  "cfg.serverUrl": "URL of the local or team justforuser server.",
+  "cfg.cliExecutable": "Path to the jfu CLI executable used for local scans and MCP stdio server."
+}

@@ -1,0 +1,11 @@
+{
+  "ext.displayName": "justforuser — Çok Katmanlı Kırılma & AST İkiz Analizi",
+  "ext.description": "Katmanlar arası etki analizi, AST yapısal ikiz tespiti ve VS Code yapay zeka asistanları için MCP entegrasyonu.",
+  "cmd.openDashboard": "Mimari Harita ve Kırılma Panelini Aç",
+  "cmd.signIn": "Erişim Anahtarı (PAT) ile Giriş Yap",
+  "cmd.signOut": "Oturumu Kapat",
+  "cmd.refresh": "Çalışma Alanı Mimarisini Yeniden Tara",
+  "cmd.askAi": "Kırılma Bağlamını Yapay Zeka Sohbetine Gönder",
+  "cfg.serverUrl": "Yerel veya ekip justforuser sunucu adresi.",
+  "cfg.cliExecutable": "Yerel tarama ve MCP sunucusu için jfu çalıştırılabilir dosya yolu."
+}

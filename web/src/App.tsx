@@ -1,0 +1,1370 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { AuthGate, SecurityView } from "./AuthViews";
+import { Graph } from "./Graph";
+import {
+  describeNode,
+  explainClone,
+  explainEdge,
+  explainWarning,
+  getKindMeta,
+  getLayerMeta,
+  getRiskMeta,
+  getSeverityLabel,
+  LAYER_COLORS,
+  resolveLocale,
+  t,
+} from "./i18n";
+import {
+  BrandMark,
+  IconAudit,
+  IconChevron,
+  IconCode,
+  IconFolder,
+  IconGlobe,
+  IconLock,
+  IconMap,
+  IconRefresh,
+  IconSearch,
+  IconTwins,
+  IconWave,
+} from "./Icons";
+import { buildIndex, computeImpact, type GraphIndex } from "./impact";
+import type {
+  AnalysisData,
+  AuthStatus,
+  GNode,
+  ImpactResult,
+  LangPref,
+  Locale,
+  Snippet,
+  UserProfile,
+} from "./types";
+
+type MainView = "map" | "simulator" | "twins" | "audit" | "security";
+type LeftTab = "tree" | "warnings" | "twins" | "hotspots";
+type RightTab = "impact" | "code";
+
+const LAYERS = ["config", "database", "backend", "frontend"] as const;
+
+function sevOrder(s: string) {
+  return s === "high" ? 0 : s === "medium" ? 1 : 2;
+}
+
+function readStoredLangPref(): LangPref {
+  try {
+    const v = localStorage.getItem("jfu_lang_pref");
+    if (v === "tr" || v === "en" || v === "auto") return v;
+  } catch {
+    // ignore
+  }
+  return "auto";
+}
+
+export default function App() {
+  const isLive = !window.__JFU_DATA__;
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(
+    isLive ? null : { auth_required: false, has_users: false, user: null, client_type: null, oauth: { github: false, google: false } },
+  );
+  const [langPref, setLangPref] = useState<LangPref>(readStoredLangPref);
+  const locale: Locale = resolveLocale(langPref);
+
+  const [data, setData] = useState<AnalysisData | null>(window.__JFU_DATA__ ?? null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [view, setView] = useState<MainView>("map");
+  const [leftTab, setLeftTab] = useState<LeftTab>("tree");
+  const [rightTab, setRightTab] = useState<RightTab>("impact");
+
+  const [selected, setSelected] = useState<string | null>(null);
+  const [activeCloneIdx, setActiveCloneIdx] = useState<number>(0);
+
+  const [kinds, setKinds] = useState<Set<string>>(new Set(["func", "route", "table", "env"]));
+  const [layers, setLayers] = useState<Set<string>>(new Set(LAYERS));
+  const [showClones, setShowClones] = useState(true);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    frontend: true,
+    backend: true,
+    database: true,
+    config: true,
+  });
+
+  const [query, setQuery] = useState("");
+  const [simFilter, setSimFilter] = useState<string>("all");
+  const [projectMenu, setProjectMenu] = useState(false);
+  const [customPath, setCustomPath] = useState("");
+  const [projectErr, setProjectErr] = useState<string | null>(null);
+  const [snippetCache, setSnippetCache] = useState<Record<string, Snippet>>(window.__JFU_DATA__?.snippets ?? {});
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
+
+  const changeLangPref = async (next: LangPref) => {
+    setLangPref(next);
+    try {
+      localStorage.setItem("jfu_lang_pref", next);
+    } catch {
+      // ignore
+    }
+    if (isLive && authStatus?.user) {
+      await fetch("/api/auth/preferences", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferred_lang: next }),
+      }).catch(() => {});
+    }
+  };
+
+  const loadAnalysis = useCallback(async (rescan = false) => {
+    setLoading(true);
+    try {
+      if (rescan) await fetch("/api/rescan", { method: "POST" });
+      const res = await fetch("/api/analysis");
+      if (res.status === 401) {
+        const st = await fetch("/api/auth/status").then((r) => r.json());
+        setAuthStatus(st);
+        setData(null);
+        return;
+      }
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      const next: AnalysisData = await res.json();
+      setData(next);
+      setSnippetCache(next.snippets ?? {});
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isLive) return;
+    (async () => {
+      try {
+        const r = await fetch("/api/auth/status");
+        const st: AuthStatus = await r.json();
+        setAuthStatus(st);
+        if (st.user?.preferred_lang && st.user.preferred_lang !== "auto") {
+          setLangPref(st.user.preferred_lang);
+        }
+        if (!st.auth_required || st.user) {
+          await loadAnalysis(false);
+        }
+      } catch (e) {
+        setError(String(e));
+      }
+    })();
+  }, [isLive, loadAnalysis]);
+
+  const handleAuthenticated = async (user: UserProfile) => {
+    setAuthStatus((prev) =>
+      prev ? { ...prev, has_users: true, user } : { auth_required: true, has_users: true, user, client_type: "web", oauth: { github: false, google: false } },
+    );
+    if (user.preferred_lang && user.preferred_lang !== "auto") {
+      setLangPref(user.preferred_lang);
+    }
+    await loadAnalysis(false);
+  };
+
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    const st: AuthStatus = await fetch("/api/auth/status").then((r) => r.json());
+    setAuthStatus(st);
+    setData(null);
+    setView("map");
+  };
+
+  const switchProject = async (path: string) => {
+    if (!path.trim()) return;
+    setLoading(true);
+    setProjectErr(null);
+    try {
+      const r = await fetch("/api/project", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path.trim() }),
+      });
+      if (!r.ok) {
+        const msg = await r.json().catch(() => ({ detail: r.statusText }));
+        throw new Error(msg.detail ?? "Directory error");
+      }
+      setSelected(null);
+      setActiveCloneIdx(0);
+      setProjectMenu(false);
+      await loadAnalysis(false);
+    } catch (e) {
+      setProjectErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const ensureSnippet = useCallback(
+    async (nodeId: string) => {
+      if (snippetCache[nodeId] || !isLive) return;
+      try {
+        const r = await fetch(`/api/snippet?node=${encodeURIComponent(nodeId)}&context=2`);
+        if (r.ok) {
+          const s: Snippet = await r.json();
+          setSnippetCache((prev) => ({ ...prev, [nodeId]: s }));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [snippetCache, isLive],
+  );
+
+  useEffect(() => {
+    if (selected) ensureSnippet(selected);
+  }, [selected, ensureSnippet]);
+
+  useEffect(() => {
+    const c = data?.clones[activeCloneIdx];
+    if (c) {
+      ensureSnippet(c.a);
+      ensureSnippet(c.b);
+    }
+  }, [data, activeCloneIdx, ensureSnippet]);
+
+  const idx: GraphIndex | null = useMemo(() => (data ? buildIndex(data) : null), [data]);
+
+  const impact: ImpactResult | null = useMemo(
+    () => (data && idx && selected && idx.nodes.has(selected) ? computeImpact(data, idx, selected) : null),
+    [data, idx, selected],
+  );
+
+  const searchHits = useMemo(() => {
+    if (!data || !query.trim()) return [];
+    const q = query.toLowerCase();
+    return data.nodes
+      .filter((n) => n.label.toLowerCase().includes(q) || (n.file ?? "").toLowerCase().includes(q))
+      .slice(0, 12);
+  }, [data, query]);
+
+  const str = t(locale);
+  const kindMeta = getKindMeta(locale);
+  const layerMeta = getLayerMeta(locale);
+
+  if (error) {
+    return (
+      <div className="state-screen">
+        <div className="state-box">
+          <h2>justforuser</h2>
+          <p>{error}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (isLive && authStatus && authStatus.auth_required && !authStatus.user) {
+    return (
+      <AuthGate
+        status={authStatus}
+        locale={locale}
+        langPref={langPref}
+        onChangeLang={changeLangPref}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  if (!data || !idx) {
+    return (
+      <div className="state-screen">
+        <div className="state-box">{str.scanning}</div>
+      </div>
+    );
+  }
+
+  const node = (id: string) => idx.nodes.get(id);
+  const rootName = data.root.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? data.root;
+
+  const selectNode = (id: string | null, switchToMap = false) => {
+    setSelected(id);
+    if (switchToMap) setView("map");
+    if (id) {
+      const n = idx.nodes.get(id);
+      if (n && !kinds.has(n.kind)) setKinds(new Set([...kinds, n.kind]));
+      if (n?.layer && !layers.has(n.layer)) setLayers(new Set([...layers, n.layer]));
+    }
+  };
+
+  const openTwinPair = (a: string, b: string) => {
+    const found = data.clones.findIndex((c) => (c.a === a && c.b === b) || (c.a === b && c.b === a));
+    if (found >= 0) setActiveCloneIdx(found);
+    setView("twins");
+  };
+
+  const toggleKind = (k: string) => {
+    const next = new Set(kinds);
+    next.has(k) ? next.delete(k) : next.add(k);
+    setKinds(next);
+  };
+
+  return (
+    <div className="shell">
+      {/* ======================== TOP BAR ======================== */}
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="brand-lockup">
+            <span className="brand-icon"><BrandMark /></span>
+            <span className="brand-name">justforuser</span>
+          </div>
+
+          <div className="project-Readout">
+            <button
+              className="project-trigger"
+              onClick={() => isLive && setProjectMenu((v) => !v)}
+              title={data.root}
+            >
+              <IconFolder />
+              <span className="project-name">{rootName}</span>
+              {isLive && <span className="caret">▾</span>}
+            </button>
+
+            {projectMenu && isLive && (
+              <div className="project-popover">
+                <div className="pop-title">{str.switchFolderTitle}</div>
+                {data.presets && data.presets.length > 0 && (
+                  <div className="preset-list">
+                    {data.presets.map((p) => (
+                      <button key={p.path} className="preset-btn" onClick={() => switchProject(p.path)}>
+                        <span>{p.label}</span>
+                        <span className="mono muted">{p.path}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {authStatus?.public_demo ? (
+                  <div className="muted small" style={{ paddingTop: 4 }}>{str.demoSandboxNote}</div>
+                ) : (
+                  <div className="custom-path-row">
+                    <input
+                      placeholder={str.folderPlaceholder}
+                      value={customPath}
+                      onChange={(e) => setCustomPath(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && switchProject(customPath)}
+                    />
+                    <button className="btn-primary" onClick={() => switchProject(customPath)}>
+                      {str.openBtn}
+                    </button>
+                  </div>
+                )}
+                {projectErr && <div className="pop-err">{projectErr}</div>}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <nav className="main-tabs">
+          <button className={view === "map" ? "nav-tab active" : "nav-tab"} onClick={() => setView("map")}>
+            <IconMap />
+            <span>{str.navMap}</span>
+          </button>
+          <button className={view === "simulator" ? "nav-tab active" : "nav-tab"} onClick={() => setView("simulator")}>
+            <IconWave />
+            <span>{str.navSimulator}</span>
+          </button>
+          <button className={view === "twins" ? "nav-tab active" : "nav-tab"} onClick={() => setView("twins")}>
+            <IconTwins />
+            <span>{str.navTwins}</span>
+            {data.clones.length > 0 && <span className="tab-count alert">{data.clones.length}</span>}
+          </button>
+          <button className={view === "audit" ? "nav-tab active" : "nav-tab"} onClick={() => setView("audit")}>
+            <IconAudit />
+            <span>{str.navAudit}</span>
+            {data.warnings.length > 0 && <span className="tab-count">{data.warnings.length}</span>}
+          </button>
+          {isLive && authStatus?.user && (
+            <button className={view === "security" ? "nav-tab active" : "nav-tab"} onClick={() => setView("security")}>
+              <IconLock />
+              <span>{str.navSecurity}</span>
+            </button>
+          )}
+        </nav>
+
+        <div className="topbar-right">
+          <div className="lang-pill">
+            <IconGlobe />
+            <select
+              value={langPref}
+              onChange={(e) => changeLangPref(e.target.value as LangPref)}
+              aria-label="Language"
+            >
+              <option value="auto">Auto ({locale.toUpperCase()})</option>
+              <option value="tr">TR</option>
+              <option value="en">EN</option>
+            </select>
+          </div>
+          {isLive && (
+            <button className="btn-ghost" onClick={() => loadAnalysis(true)} disabled={loading}>
+              <IconRefresh />
+              <span>{loading ? str.scanning : str.rescan}</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* ======================== VIEW 1: MAP ======================== */}
+      {view === "map" && (
+        <div className="workspace-map">
+          <aside className="sidebar-left">
+            <div className="search-box">
+              <IconSearch />
+              <input
+                placeholder={str.searchPlaceholder}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {searchHits.length > 0 && (
+                <ul className="search-dropdown">
+                  {searchHits.map((n) => (
+                    <li
+                      key={n.id}
+                      onClick={() => {
+                        selectNode(n.id);
+                        setQuery("");
+                      }}
+                    >
+                      <LayerDot layer={n.layer} kind={n.kind} />
+                      <span className="hit-label">{n.label}</span>
+                      <span className="hit-kind">{kindMeta[n.kind]?.badge ?? n.kind}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="subtabs">
+              <button className={leftTab === "tree" ? "on" : ""} onClick={() => setLeftTab("tree")}>
+                {str.subLayers}
+              </button>
+              <button className={leftTab === "warnings" ? "on" : ""} onClick={() => setLeftTab("warnings")}>
+                {str.subFindings} {data.warnings.length > 0 && <em>{data.warnings.length}</em>}
+              </button>
+              <button className={leftTab === "twins" ? "on" : ""} onClick={() => setLeftTab("twins")}>
+                {str.subTwins} {data.clones.length > 0 && <em>{data.clones.length}</em>}
+              </button>
+              <button className={leftTab === "hotspots" ? "on" : ""} onClick={() => setLeftTab("hotspots")}>
+                {str.subHotspots}
+              </button>
+            </div>
+
+            <div className="sidebar-scroll">
+              {leftTab === "tree" && (
+                <div className="layer-tree">
+                  {LAYERS.map((layerKey) => {
+                    const meta = layerMeta[layerKey];
+                    const items = data.nodes
+                      .filter((n) => n.layer === layerKey && n.kind !== "file" && n.kind !== "column")
+                      .sort((a, b) => b.dependents - a.dependents || a.label.localeCompare(b.label));
+                    if (items.length === 0) return null;
+                    const open = openGroups[layerKey] ?? true;
+                    return (
+                      <div key={layerKey} className="tree-section">
+                        <button
+                          className="tree-head"
+                          onClick={() => setOpenGroups((g) => ({ ...g, [layerKey]: !open }))}
+                        >
+                          <IconChevron open={open} />
+                          <i className="swatch" style={{ background: meta.color }} />
+                          <span>{meta.short}</span>
+                          <span className="tree-count">{items.length}</span>
+                        </button>
+                        {open && (
+                          <div className="tree-items">
+                            {items.map((n) => (
+                              <button
+                                key={n.id}
+                                className={selected === n.id ? "tree-row selected" : "tree-row"}
+                                onClick={() => selectNode(n.id)}
+                              >
+                                <span className="kind-code">{kindMeta[n.kind]?.badge}</span>
+                                <span className="row-name">{n.label}</span>
+                                {n.dependents > 0 && <span className="dep-pill">{n.dependents}</span>}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {leftTab === "warnings" && (
+                <div className="card-list">
+                  {data.warnings.length === 0 ? (
+                    <div className="empty-note">{str.noWarnings}</div>
+                  ) : (
+                    [...data.warnings]
+                      .sort((a, b) => sevOrder(a.severity) - sevOrder(b.severity))
+                      .map((w, i) => {
+                        const ex = explainWarning(locale, w);
+                        return (
+                          <div
+                            key={i}
+                            className={`list-card sev-${w.severity}`}
+                            onClick={() => (w.node ? selectNode(w.node) : setView("audit"))}
+                          >
+                            <div className="card-top">
+                              <span className={`sev-tag ${w.severity}`}>{getSeverityLabel(locale, w.severity)}</span>
+                              <span className="link-hint">{str.inspectArrow}</span>
+                            </div>
+                            <div className="card-heading">{ex.title}</div>
+                            <p className="card-desc">{ex.what}</p>
+                          </div>
+                        );
+                      })
+                  )}
+                </div>
+              )}
+
+              {leftTab === "twins" && (
+                <div className="card-list">
+                  {data.clones.length === 0 ? (
+                    <div className="empty-note">{str.noTwins}</div>
+                  ) : (
+                    data.clones.map((c, i) => {
+                      const na = node(c.a);
+                      const nb = node(c.b);
+                      const info = explainClone(locale, c, na, nb);
+                      return (
+                        <div key={i} className="list-card" onClick={() => selectNode(c.a)}>
+                          <div className="card-top">
+                            <span className={c.kind === "cross-language" ? "sev-tag high" : "sev-tag medium"}>
+                              {info.badge}
+                            </span>
+                            <button
+                              className="inline-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveCloneIdx(i);
+                                setView("twins");
+                              }}
+                            >
+                              {str.compareBtn}
+                            </button>
+                          </div>
+                          <div className="twin-pair-names">
+                            <div>
+                              <LayerDot layer={na?.layer ?? null} kind={na?.kind} />
+                              <b>{na?.label}</b>
+                              <span className="mono muted"> {na?.file}</span>
+                            </div>
+                            <div>
+                              <LayerDot layer={nb?.layer ?? null} kind={nb?.kind} />
+                              <b>{nb?.label}</b>
+                              <span className="mono muted"> {nb?.file}</span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {leftTab === "hotspots" && (
+                <div className="card-list">
+                  <div className="section-caption">{str.hotspotsCaption}</div>
+                  {data.hotspots.map((h) => {
+                    const max = Math.max(1, data.hotspots[0]?.dependents ?? 1);
+                    const pct = Math.round((h.dependents / max) * 100);
+                    return (
+                      <button
+                        key={h.id}
+                        className={selected === h.id ? "hotspot-row selected" : "hotspot-row"}
+                        onClick={() => selectNode(h.id)}
+                      >
+                        <div className="hs-top">
+                          <LayerDot layer={h.layer} kind={h.kind} />
+                          <span className="hs-name">{h.label}</span>
+                          <span className="hs-num">
+                            {h.dependents} {str.dependentsSuffix}
+                          </span>
+                        </div>
+                        <div className="hs-bar">
+                          <div style={{ width: `${pct}%` }} />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </aside>
+
+          <Graph
+            data={data}
+            locale={locale}
+            visibleKinds={kinds}
+            visibleLayers={layers}
+            showClones={showClones}
+            selected={selected}
+            impact={impact}
+            onSelect={(id) => selectNode(id)}
+            onToggleKind={toggleKind}
+            onToggleClones={() => setShowClones((v) => !v)}
+          />
+
+          <aside className="sidebar-right">
+            {selected && impact && node(selected) ? (
+              <InspectorPanel
+                locale={locale}
+                target={node(selected)!}
+                impact={impact}
+                node={node}
+                rightTab={rightTab}
+                setRightTab={setRightTab}
+                snippet={snippetCache[selected]}
+                onSelect={(id) => selectNode(id)}
+                onOpenTwin={openTwinPair}
+                onClear={() => setSelected(null)}
+              />
+            ) : (
+              <OverviewGuide
+                locale={locale}
+                data={data}
+                onSelect={(id) => selectNode(id)}
+                onSwitchView={setView}
+              />
+            )}
+          </aside>
+        </div>
+      )}
+
+      {/* ======================== VIEW 2: SIMULATOR ======================== */}
+      {view === "simulator" && (
+        <SimulatorView
+          locale={locale}
+          data={data}
+          idx={idx}
+          selected={selected}
+          simFilter={simFilter}
+          setSimFilter={setSimFilter}
+          onSelect={(id) => setSelected(id)}
+          onOpenInMap={(id) => selectNode(id, true)}
+          onOpenTwin={openTwinPair}
+        />
+      )}
+
+      {/* ======================== VIEW 3: TWINS STUDIO ======================== */}
+      {view === "twins" && (
+        <TwinsStudioView
+          locale={locale}
+          data={data}
+          node={node}
+          activeIdx={activeCloneIdx}
+          setActiveIdx={setActiveCloneIdx}
+          snippets={snippetCache}
+          onOpenInMap={(id) => selectNode(id, true)}
+        />
+      )}
+
+      {/* ======================== VIEW 4: AUDIT REPORT ======================== */}
+      {view === "audit" && (
+        <AuditReportView
+          locale={locale}
+          data={data}
+          node={node}
+          onSelectInMap={(id) => selectNode(id, true)}
+          onOpenTwins={() => setView("twins")}
+        />
+      )}
+
+      {/* ======================== VIEW 5: ACCOUNT & SECURITY LOGS ======================== */}
+      {view === "security" && authStatus?.user && (
+        <SecurityView
+          user={authStatus.user}
+          locale={locale}
+          langPref={langPref}
+          onChangeLang={changeLangPref}
+          onLogout={handleLogout}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+   SUBCOMPONENTS
+   ============================================================================ */
+
+function LayerDot({ layer, kind }: { layer: string | null; kind?: string }) {
+  const color = kind === "route" ? "#2fb39f" : LAYER_COLORS[layer ?? ""] ?? "#8a919e";
+  return <i className="swatch" style={{ background: color }} />;
+}
+
+function OverviewGuide({
+  locale,
+  data,
+  onSelect,
+  onSwitchView,
+}: {
+  locale: Locale;
+  data: AnalysisData;
+  onSelect: (id: string) => void;
+  onSwitchView: (v: MainView) => void;
+}) {
+  const s = t(locale);
+  const layerMeta = getLayerMeta(locale);
+  const sampleColumn = data.nodes.find((n) => n.kind === "column");
+  const sampleCloneFn = data.clones[0]?.a;
+  const sampleEnv = data.nodes.find((n) => n.kind === "env" && n.dependents > 0);
+
+  return (
+    <div className="guide-panel">
+      <div className="guide-header">
+        <span className="eyebrow">{s.guideEyebrow}</span>
+        <h3>{s.guideTitle}</h3>
+        <p>{s.guideBody}</p>
+      </div>
+
+      <div className="guide-section">
+        <div className="section-title">{s.quickScenarios}</div>
+        <div className="scenario-list">
+          {sampleCloneFn && (
+            <button className="scenario-btn" onClick={() => onSelect(sampleCloneFn)}>
+              <span className="sc-tag">{s.sc1Tag}</span>
+              <b>{s.sc1Title}</b>
+              <span>{s.sc1Body}</span>
+            </button>
+          )}
+          {sampleColumn && (
+            <button className="scenario-btn" onClick={() => onSelect(sampleColumn.id)}>
+              <span className="sc-tag">{s.sc2Tag}</span>
+              <b>{s.sc2Title(sampleColumn.label)}</b>
+              <span>{s.sc2Body}</span>
+            </button>
+          )}
+          {sampleEnv && (
+            <button className="scenario-btn" onClick={() => onSelect(sampleEnv.id)}>
+              <span className="sc-tag">{s.sc3Tag}</span>
+              <b>{s.sc3Title(sampleEnv.label)}</b>
+              <span>{s.sc3Body}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="guide-section">
+        <div className="section-title">{s.layerSummaryTitle}</div>
+        <div className="layer-explain-list">
+          {Object.entries(layerMeta).map(([k, m]) => {
+            const count = data.nodes.filter((n) => n.layer === k && n.kind !== "file").length;
+            return (
+              <div key={k} className="layer-explain-row">
+                <div className="le-head">
+                  <i className="swatch" style={{ background: m.color }} />
+                  <b>{m.label}</b>
+                  <span className="muted">
+                    {count} {s.itemsSuffix}
+                  </span>
+                </div>
+                <p>{m.desc}</p>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="guide-footer">
+        <button className="btn-secondary full" onClick={() => onSwitchView("audit")}>
+          {s.openFullAudit}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InspectorPanel({
+  locale,
+  target,
+  impact,
+  node,
+  rightTab,
+  setRightTab,
+  snippet,
+  onSelect,
+  onOpenTwin,
+  onClear,
+}: {
+  locale: Locale;
+  target: GNode;
+  impact: ImpactResult;
+  node: (id: string) => GNode | undefined;
+  rightTab: RightTab;
+  setRightTab: (t: RightTab) => void;
+  snippet?: Snippet;
+  onSelect: (id: string) => void;
+  onOpenTwin: (a: string, b: string) => void;
+  onClear: () => void;
+}) {
+  const s = t(locale);
+  const kindMeta = getKindMeta(locale);
+  const layerMeta = getLayerMeta(locale);
+  const riskMeta = getRiskMeta(locale, impact.risk);
+
+  const grouped = new Map<string, typeof impact.affected>();
+  for (const a of impact.affected) {
+    const l = node(a.id)?.layer ?? "other";
+    if (!grouped.has(l)) grouped.set(l, []);
+    grouped.get(l)!.push(a);
+  }
+
+  return (
+    <div className="inspector">
+      <div className="insp-head">
+        <div className="insp-toprow">
+          <span className="kind-pill">
+            <LayerDot layer={target.layer} kind={target.kind} />
+            {kindMeta[target.kind]?.singular ?? target.kind}
+          </span>
+          <button className="close-btn" onClick={onClear}>
+            {s.clearSelection}
+          </button>
+        </div>
+        <h3 className="insp-title">{target.label}</h3>
+        <p className="insp-desc">{describeNode(locale, target)}</p>
+
+        <div className="subtabs compact">
+          <button className={rightTab === "impact" ? "on" : ""} onClick={() => setRightTab("impact")}>
+            {s.tabImpact} ({impact.affected.length})
+          </button>
+          <button className={rightTab === "code" ? "on" : ""} onClick={() => setRightTab("code")}>
+            <IconCode /> {s.tabSource}
+          </button>
+        </div>
+      </div>
+
+      {rightTab === "code" ? (
+        <div className="insp-code-wrap">
+          {snippet ? (
+            <>
+              <div className="code-meta mono">
+                {snippet.file} · {s.linesLabel} {snippet.start}–{snippet.end}
+              </div>
+              <pre className="code-block">
+                {snippet.code.split("\n").map((line, i) => (
+                  <div key={i} className="code-line">
+                    <span className="ln">{snippet.start + i}</span>
+                    <span>{line}</span>
+                  </div>
+                ))}
+              </pre>
+            </>
+          ) : (
+            <div className="empty-note">{s.noSource}</div>
+          )}
+        </div>
+      ) : (
+        <div className="insp-body">
+          <div className={`risk-banner ${impact.risk}`}>
+            <div className="rb-top">
+              <span className="rb-badge">{riskMeta.label}</span>
+              <span className="rb-metrics">
+                {impact.affected.length} {s.affectedWord} · {Object.keys(impact.byLayer).length} {s.layersWord} ·{" "}
+                {impact.twins.length} {s.twinsWord}
+              </span>
+            </div>
+            <p>{riskMeta.summary}</p>
+          </div>
+
+          {impact.twins.length > 0 && (
+            <div className="twins-callout">
+              <div className="tc-head">
+                {s.forgottenTwinsTitle} ({impact.twins.length})
+              </div>
+              <p className="tc-explain">{s.forgottenTwinsDesc}</p>
+              {impact.twins.map((tw) => {
+                const tn = node(tw.twin);
+                const pct = Math.round(tw.similarity * 100);
+                return (
+                  <div key={tw.twin} className="tc-item">
+                    <div className="tc-row" onClick={() => onSelect(tw.twin)}>
+                      <LayerDot layer={tn?.layer ?? null} kind={tn?.kind} />
+                      <b>{tn?.label}</b>
+                      <span className="mono muted">
+                        {tn?.file}:{tn?.line}
+                      </span>
+                    </div>
+                    <div className="tc-actions">
+                      <span className="sev-tag high">
+                        {locale === "tr" ? `%${pct}` : `${pct}%`}{" "}
+                        {tw.kind === "cross-language"
+                          ? locale === "tr"
+                            ? "Diller Arası"
+                            : "Cross-Language"
+                          : locale === "tr"
+                            ? "Yapısal İkiz"
+                            : "Structural Twin"}
+                      </span>
+                      <button className="inline-btn" onClick={() => onOpenTwin(tw.of, tw.twin)}>
+                        {s.compareSideBySide}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {impact.affected.length === 0 ? (
+            <div className="empty-note">{s.noDependents}</div>
+          ) : (
+            <div className="chain-groups">
+              {[...grouped.entries()].map(([layerKey, items]) => {
+                const lm = (layerMeta as Record<string, { label: string; color: string }>)[layerKey];
+                return (
+                  <div key={layerKey} className="chain-group">
+                    <div className="cg-head">
+                      <i className="swatch" style={{ background: lm?.color ?? "#888" }} />
+                      <span>{lm?.label ?? layerKey}</span>
+                      <span className="muted">({items.length})</span>
+                    </div>
+                    {items.map((a) => {
+                      const an = node(a.id);
+                      const fn = node(a.from);
+                      return (
+                        <div key={a.id} className="chain-card" onClick={() => onSelect(a.id)}>
+                          <div className="cc-top">
+                            <span className="step-tag">
+                              {a.depth}
+                              {s.stepSuffix}
+                            </span>
+                            <b>{an?.label}</b>
+                            {an?.file && an.kind !== "file" && (
+                              <span className="mono muted">
+                                {an.file}:{an.line}
+                              </span>
+                            )}
+                          </div>
+                          <p className="cc-reason">{explainEdge(locale, a, target.label, fn, an)}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ======================== VIEW 2: SIMULATOR ======================== */
+
+function SimulatorView({
+  locale,
+  data,
+  idx,
+  selected,
+  simFilter,
+  setSimFilter,
+  onSelect,
+  onOpenInMap,
+  onOpenTwin,
+}: {
+  locale: Locale;
+  data: AnalysisData;
+  idx: GraphIndex;
+  selected: string | null;
+  simFilter: string;
+  setSimFilter: (f: string) => void;
+  onSelect: (id: string) => void;
+  onOpenInMap: (id: string) => void;
+  onOpenTwin: (a: string, b: string) => void;
+}) {
+  const s = t(locale);
+  const kindMeta = getKindMeta(locale);
+  const layerMeta = getLayerMeta(locale);
+
+  const candidates = useMemo(() => {
+    return data.nodes
+      .filter((n) => n.kind !== "file" && (simFilter === "all" || n.layer === simFilter || n.kind === simFilter))
+      .sort((a, b) => b.dependents - a.dependents || a.label.localeCompare(b.label));
+  }, [data, simFilter]);
+
+  const activeId = selected && idx.nodes.has(selected) ? selected : candidates[0]?.id ?? null;
+  const impact = useMemo(() => (activeId ? computeImpact(data, idx, activeId) : null), [data, idx, activeId]);
+  const target = activeId ? idx.nodes.get(activeId) : undefined;
+
+  const waves = useMemo(() => {
+    const map = new Map<number, NonNullable<typeof impact>["affected"]>();
+    if (!impact) return map;
+    for (const a of impact.affected) {
+      if (!map.has(a.depth)) map.set(a.depth, []);
+      map.get(a.depth)!.push(a);
+    }
+    return map;
+  }, [impact]);
+
+  return (
+    <div className="simulator-layout">
+      <aside className="sim-picker">
+        <div className="sim-picker-head">
+          <div className="section-title">{s.simPickTarget}</div>
+          <div className="filter-pills-wrap">
+            {[
+              ["all", s.simAll],
+              ["database", layerMeta.database.short],
+              ["route", kindMeta.route.label],
+              ["backend", layerMeta.backend.short],
+              ["config", ".env"],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                className={simFilter === k ? "pill active" : "pill"}
+                onClick={() => setSimFilter(k)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="sidebar-scroll">
+          {candidates.map((n) => (
+            <button
+              key={n.id}
+              className={activeId === n.id ? "tree-row selected" : "tree-row"}
+              onClick={() => onSelect(n.id)}
+            >
+              <LayerDot layer={n.layer} kind={n.kind} />
+              <span className="kind-code">{kindMeta[n.kind]?.badge}</span>
+              <span className="row-name">{n.label}</span>
+              <span className="dep-pill">{n.dependents}</span>
+            </button>
+          ))}
+        </div>
+      </aside>
+
+      <div className="sim-stage">
+        {target && impact ? (
+          <div className="sim-content">
+            <div className="sim-hero">
+              <div>
+                <span className="eyebrow">{s.simEyebrow}</span>
+                <h2>{target.label}</h2>
+                <p className="muted">{describeNode(locale, target)}</p>
+              </div>
+              <div className="sim-hero-actions">
+                <span className={`sev-tag ${impact.risk}`}>{getRiskMeta(locale, impact.risk).label}</span>
+                <button className="btn-secondary" onClick={() => onOpenInMap(target.id)}>
+                  {s.showInMap}
+                </button>
+              </div>
+            </div>
+
+            {impact.twins.length > 0 && (
+              <div className="twins-callout wide">
+                <div className="tc-head">{s.simTwinsHead}</div>
+                <div className="sim-twins-grid">
+                  {impact.twins.map((tw) => {
+                    const tn = idx.nodes.get(tw.twin);
+                    return (
+                      <div key={tw.twin} className="sim-twin-box">
+                        <div>
+                          <LayerDot layer={tn?.layer ?? null} kind={tn?.kind} />
+                          <b>{tn?.label}</b>
+                          <div className="mono muted">
+                            {tn?.file}:{tn?.line}
+                          </div>
+                        </div>
+                        <button className="btn-ghost" onClick={() => onOpenTwin(tw.of, tw.twin)}>
+                          %{Math.round(tw.similarity * 100)} {s.compareBtn}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="waves-title">{s.wavesTitle}</div>
+            {waves.size === 0 ? (
+              <div className="empty-note">{s.noDependents}</div>
+            ) : (
+              <div className="waves-columns">
+                {[...waves.entries()].map(([depth, items]) => (
+                  <div key={depth} className="wave-col">
+                    <div className="wave-col-head">
+                      <span>{s.waveLabel(depth)}</span>
+                      <span className="muted">{s.componentsCount(items.length)}</span>
+                    </div>
+                    {items.map((a) => {
+                      const an = idx.nodes.get(a.id);
+                      const fn = idx.nodes.get(a.from);
+                      const lm = (layerMeta as Record<string, { short: string }>)[an?.layer ?? ""];
+                      return (
+                        <div key={a.id} className="wave-card" onClick={() => onSelect(a.id)}>
+                          <div className="wc-layer">
+                            <LayerDot layer={an?.layer ?? null} kind={an?.kind} />
+                            <span>{lm?.short ?? an?.kind}</span>
+                          </div>
+                          <div className="wc-title">{an?.label}</div>
+                          {an?.file && (
+                            <div className="mono muted">
+                              {an.file}:{an.line}
+                            </div>
+                          )}
+                          <p>{explainEdge(locale, a, target.label, fn, an)}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="empty-note">—</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ======================== VIEW 3: TWINS STUDIO ======================== */
+
+function TwinsStudioView({
+  locale,
+  data,
+  node,
+  activeIdx,
+  setActiveIdx,
+  snippets,
+  onOpenInMap,
+}: {
+  locale: Locale;
+  data: AnalysisData;
+  node: (id: string) => GNode | undefined;
+  activeIdx: number;
+  setActiveIdx: (i: number) => void;
+  snippets: Record<string, Snippet>;
+  onOpenInMap: (id: string) => void;
+}) {
+  const s = t(locale);
+  if (data.clones.length === 0) {
+    return (
+      <div className="state-screen">
+        <div className="state-box">
+          <h3>{s.noTwins}</h3>
+        </div>
+      </div>
+    );
+  }
+
+  const current = data.clones[Math.min(activeIdx, data.clones.length - 1)];
+  const na = node(current.a);
+  const nb = node(current.b);
+  const info = explainClone(locale, current, na, nb);
+
+  const renderPane = (id: string, n?: GNode) => {
+    const snip = snippets[id];
+    return (
+      <div className="diff-pane">
+        <div className="diff-pane-head">
+          <div>
+            <LayerDot layer={n?.layer ?? null} kind={n?.kind} />
+            <b>{n?.label}</b>
+            <span className="mono muted">
+              {" "}
+              · {n?.file}:{n?.line}
+            </span>
+          </div>
+          <button className="inline-btn" onClick={() => onOpenInMap(id)}>
+            {s.selectInMap}
+          </button>
+        </div>
+        <pre className="code-block studio">
+          {snip ? (
+            snip.code.split("\n").map((line, i) => (
+              <div key={i} className="code-line">
+                <span className="ln">{snip.start + i}</span>
+                <span>{line}</span>
+              </div>
+            ))
+          ) : (
+            <div className="pad muted">{s.scanning}</div>
+          )}
+        </pre>
+      </div>
+    );
+  };
+
+  return (
+    <div className="twins-studio">
+      <aside className="twins-sidebar">
+        <div className="sim-picker-head">
+          <div className="section-title">
+            {s.twinsListTitle} ({data.clones.length})
+          </div>
+          <p className="small muted">{s.twinsListSub}</p>
+        </div>
+        <div className="sidebar-scroll">
+          {data.clones.map((c, i) => {
+            const a = node(c.a);
+            const b = node(c.b);
+            const ci = explainClone(locale, c, a, b);
+            return (
+              <button
+                key={i}
+                className={i === activeIdx ? "twin-select-card active" : "twin-select-card"}
+                onClick={() => setActiveIdx(i)}
+              >
+                <div className="tsc-top">
+                  <span className={c.kind === "cross-language" ? "sev-tag high" : "sev-tag medium"}>{ci.badge}</span>
+                </div>
+                <div className="tsc-names">
+                  <span>{a?.label}</span>
+                  <span className="muted">↔</span>
+                  <span>{b?.label}</span>
+                </div>
+                <div className="mono muted small">
+                  {a?.lang} / {b?.lang}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      <div className="twins-main">
+        <div className="twins-explain-bar">
+          <div className="teb-col">
+            <span className="eyebrow">{info.badge}</span>
+            <h3>{info.title}</h3>
+            <p>{info.detail}</p>
+          </div>
+          <div className="teb-advice">
+            <span className="eyebrow">{s.refactorEyebrow}</span>
+            <p>{info.advice}</p>
+          </div>
+        </div>
+
+        <div className="diff-grid">
+          {renderPane(current.a, na)}
+          {renderPane(current.b, nb)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ======================== VIEW 4: AUDIT REPORT ======================== */
+
+function AuditReportView({
+  locale,
+  data,
+  node,
+  onSelectInMap,
+  onOpenTwins,
+}: {
+  locale: Locale;
+  data: AnalysisData;
+  node: (id: string) => GNode | undefined;
+  onSelectInMap: (id: string) => void;
+  onOpenTwins: () => void;
+}) {
+  const s = t(locale);
+  const layerMeta = getLayerMeta(locale);
+  const sortedWarnings = [...data.warnings].sort((a, b) => sevOrder(a.severity) - sevOrder(b.severity));
+
+  return (
+    <div className="audit-scroll">
+      <div className="audit-container">
+        <div className="audit-header">
+          <div>
+            <span className="eyebrow">{s.auditEyebrow}</span>
+            <h2>{s.auditTitle}</h2>
+            <p className="muted">{s.auditSub}</p>
+          </div>
+          {data.clones.length > 0 && (
+            <button className="btn-secondary" onClick={onOpenTwins}>
+              {s.openTwinsStudio(data.clones.length)}
+            </button>
+          )}
+        </div>
+
+        <section className="audit-section">
+          <h3>
+            {s.findingsHeading} ({sortedWarnings.length})
+          </h3>
+          {sortedWarnings.length === 0 ? (
+            <div className="empty-note">{s.noWarnings}</div>
+          ) : (
+            <div className="audit-cards">
+              {sortedWarnings.map((w, i) => {
+                const ex = explainWarning(locale, w);
+                const linked = w.node ? node(w.node) : undefined;
+                return (
+                  <div key={i} className={`audit-card sev-${w.severity}`}>
+                    <div className="ac-header">
+                      <span className={`sev-tag ${w.severity}`}>{getSeverityLabel(locale, w.severity)}</span>
+                      <h4>{ex.title}</h4>
+                      {linked && (
+                        <button className="inline-btn" onClick={() => onSelectInMap(linked.id)}>
+                          {s.showInMap}
+                        </button>
+                      )}
+                    </div>
+                    <div className="ac-columns">
+                      <div>
+                        <span className="ac-label">{s.colWhat}</span>
+                        <p>{ex.what}</p>
+                      </div>
+                      <div>
+                        <span className="ac-label">{s.colWhy}</span>
+                        <p>{ex.why}</p>
+                      </div>
+                      <div>
+                        <span className="ac-label">{s.colFix}</span>
+                        <p>{ex.fix}</p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        <section className="audit-section">
+          <h3>{s.hotspotsHeading}</h3>
+          <p className="muted small">{s.hotspotsSub}</p>
+          <div className="audit-table">
+            {data.hotspots.map((h) => {
+              const max = Math.max(1, data.hotspots[0]?.dependents ?? 1);
+              const n = node(h.id);
+              const lm = (layerMeta as Record<string, { short: string }>)[h.layer ?? ""];
+              return (
+                <div key={h.id} className="at-row" onClick={() => onSelectInMap(h.id)}>
+                  <div className="at-main">
+                    <LayerDot layer={h.layer} kind={h.kind} />
+                    <b>{h.label}</b>
+                    <span className="mono muted">{n?.file ? `${n.file}:${n.line}` : ""}</span>
+                  </div>
+                  <div className="at-layer">{lm?.short ?? h.kind}</div>
+                  <div className="at-bar-wrap">
+                    <div className="hs-bar">
+                      <div style={{ width: `${Math.round((h.dependents / max) * 100)}%` }} />
+                    </div>
+                    <span>
+                      {h.dependents} {s.dependentsSuffix}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

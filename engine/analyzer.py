@@ -1,0 +1,615 @@
+"""Orchestrates parsing, cross-stack linking, clone detection and impact analysis."""
+from __future__ import annotations
+
+import posixpath
+import re
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+from . import models as M
+from .clones import FuncSig, detect_clones
+from .models import Clone, Graph, Node, Warning
+from .parsers.base import FileFacts, Usage
+from .parsers.js_parser import parse_js
+from .parsers.python_parser import parse_python
+from .util import (
+    JS_EXT, PY_EXT, SQL_EXT, TS_EXT, discover_files, is_compose_file, is_env_file, normalize_path,
+    parse_schema, paths_match, read_text, rel, sql_tables, sql_words,
+)
+
+JS_RESOLVE_EXT = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"]
+GENERIC_FIELDS = {"id", "name", "type", "data", "value", "status"}
+_ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", re.M)
+_COMPOSE_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def func_id(path: str, qual: str) -> str:
+    return f"func:{path}::{qual}"
+
+
+def file_id(path: str) -> str:
+    return f"file:{path}"
+
+
+class Analysis:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.graph = Graph()
+        self.facts: dict[str, FileFacts] = {}
+        self._rev: dict[str, list[M.Edge]] | None = None
+        self._dependents_cache: dict[str, int] = {}
+
+    # ---------------------------------------------------------------- query API
+
+    @property
+    def reverse(self) -> dict[str, list[M.Edge]]:
+        if self._rev is None:
+            rev: dict[str, list[M.Edge]] = defaultdict(list)
+            for e in self.graph.edges:
+                if e.kind not in M.NON_PROPAGATING:
+                    rev[e.target].append(e)
+            self._rev = rev
+        return self._rev
+
+    def find(self, query: str) -> list[Node]:
+        """Resolve a user query (id, file path, function name, route, env key, table) to nodes."""
+        g = self.graph.nodes
+        if query in g:
+            return [g[query]]
+        q = query.strip().lower().replace("\\", "/")
+        exact = [n for n in g.values() if n.label.lower() == q or (n.file and n.file.lower() == q and n.kind == M.FILE)]
+        if exact:
+            return exact
+        return [n for n in g.values() if q in n.id.lower()][:25]
+
+    def _seeds(self, node_id: str) -> list[str]:
+        n = self.graph.nodes[node_id]
+        seeds = [node_id]
+        if n.kind == M.FILE:
+            seeds += [e.target for e in self.graph.edges if e.source == node_id and e.kind == M.CONTAINS]
+        return seeds
+
+    def impact(self, node_id: str, max_depth: int = 50) -> dict[str, Any]:
+        if node_id not in self.graph.nodes:
+            raise KeyError(node_id)
+        seeds = self._seeds(node_id)
+        depth: dict[str, int] = {s: 0 for s in seeds}
+        parent: dict[str, tuple[str, str, str]] = {}
+        q = deque(seeds)
+        while q:
+            cur = q.popleft()
+            if depth[cur] >= max_depth:
+                continue
+            for e in self.reverse.get(cur, []):
+                if e.source not in depth:
+                    depth[e.source] = depth[cur] + 1
+                    parent[e.source] = (cur, e.kind, e.confidence)
+                    q.append(e.source)
+
+        affected = []
+        for nid, d in depth.items():
+            if nid in seeds:
+                continue
+            path, cur, conf = [], nid, "high"
+            while cur in parent:
+                p, kind, c = parent[cur]
+                path.append({"from": cur, "to": p, "kind": kind})
+                if c != "high":
+                    conf = c if conf == "high" or c == "low" else conf
+                cur = p
+            n = self.graph.nodes[nid]
+            affected.append({"id": nid, "label": n.label, "kind": n.kind, "layer": n.layer, "file": n.file,
+                             "line": n.line, "depth": d, "confidence": conf, "path": path})
+        affected.sort(key=lambda a: (a["depth"], a["layer"] or "", a["label"]))
+
+        # forgotten twins: structural clones of what you are changing
+        seed_set = set(seeds)
+        twins = []
+        for c in self.graph.clones:
+            for mine, other in ((c.a, c.b), (c.b, c.a)):
+                if mine in seed_set and other not in seed_set:
+                    on = self.graph.nodes[other]
+                    twins.append({
+                        "of": mine, "twin": other, "label": on.label, "file": on.file, "line": on.line,
+                        "layer": on.layer, "kind": c.kind, "similarity": c.similarity,
+                        "twin_dependents": self.dependents_count(other),
+                    })
+        twins.sort(key=lambda t: -t["similarity"])
+
+        layers: dict[str, int] = defaultdict(int)
+        for a in affected:
+            layers[a["layer"] or "other"] += 1
+        n = self.graph.nodes[node_id]
+        return {
+            "target": n.to_dict(),
+            "affected": affected,
+            "twins": twins,
+            "by_layer": dict(layers),
+            "risk": _risk_label(len(affected), len(twins), len(layers)),
+        }
+
+    def dependents_count(self, node_id: str) -> int:
+        if node_id in self._dependents_cache:
+            return self._dependents_cache[node_id]
+        seen = {node_id}
+        q = deque([node_id])
+        while q:
+            cur = q.popleft()
+            for e in self.reverse.get(cur, []):
+                if e.source not in seen:
+                    seen.add(e.source)
+                    q.append(e.source)
+        self._dependents_cache[node_id] = len(seen) - 1
+        return len(seen) - 1
+
+    def hotspots(self, limit: int = 15) -> list[dict[str, Any]]:
+        rows = []
+        for n in self.graph.nodes.values():
+            if n.kind in (M.FILE, M.HTTP_CALL):
+                continue
+            c = self.dependents_count(n.id)
+            if c:
+                rows.append({"id": n.id, "label": n.label, "kind": n.kind, "layer": n.layer, "dependents": c})
+        rows.sort(key=lambda r: -r["dependents"])
+        return rows[:limit]
+
+    def stats(self) -> dict[str, Any]:
+        kinds: dict[str, int] = defaultdict(int)
+        for n in self.graph.nodes.values():
+            kinds[n.kind] += 1
+        clones: dict[str, int] = defaultdict(int)
+        for c in self.graph.clones:
+            clones[c.kind] += 1
+        sev: dict[str, int] = defaultdict(int)
+        for w in self.graph.warnings:
+            sev[w.severity] += 1
+        return {"nodes": dict(kinds), "edges": len(self.graph.edges), "clones": dict(clones),
+                "warnings": dict(sev)}
+
+    def snippet(self, node_id: str, context: int = 0) -> dict[str, Any] | None:
+        n = self.graph.nodes.get(node_id)
+        if n is None or not n.file or not n.line:
+            return None
+        path = (self.root / n.file).resolve()
+        if self.root not in path.parents or not path.is_file():
+            return None
+        lines = read_text(path).splitlines()
+        start = max(1, n.line - context)
+        end = min(len(lines), (n.end_line or n.line + 15) + context)
+        return {"file": n.file, "start": start, "end": end, "code": "\n".join(lines[start - 1:end])}
+
+    def to_dict(self, with_snippets: bool = False) -> dict[str, Any]:
+        d = self.graph.to_dict()
+        d["root"] = str(self.root)
+        d["stats"] = self.stats()
+        d["hotspots"] = self.hotspots()
+        for node in d["nodes"]:
+            node["dependents"] = self.dependents_count(node["id"])
+        if with_snippets:
+            ids = [n.id for n in self.graph.nodes.values() if n.kind in (M.FUNC, M.ROUTE, M.TABLE, M.ENV)]
+            d["snippets"] = {i: s for i in ids if (s := self.snippet(i))}
+        return d
+
+
+def _risk_label(n_affected: int, n_twins: int, n_layers: int) -> str:
+    score = n_affected + 4 * n_twins + 3 * max(0, n_layers - 1)
+    if score >= 15:
+        return "high"
+    if score >= 5:
+        return "medium"
+    return "low"
+
+
+# ==================================================================== build
+
+def analyze(root: str | Path) -> Analysis:
+    root = Path(root).resolve()
+    a = Analysis(root)
+    g = a.graph
+    env_files: list[tuple[str, str]] = []
+    compose_files: list[tuple[str, str]] = []
+    schema_files: list[tuple[str, str]] = []
+
+    # ---------- 1. parse
+    for p in discover_files(root):
+        rp = rel(root, p)
+        ext = p.suffix.lower()
+        try:
+            text = read_text(p)
+        except OSError:
+            continue
+        if ext in PY_EXT:
+            a.facts[rp] = parse_python(rp, text)
+        elif ext in JS_EXT | TS_EXT:
+            if rp.endswith(".d.ts") or ".min." in p.name:
+                continue
+            a.facts[rp] = parse_js(rp, text)
+        elif ext in SQL_EXT:
+            schema_files.append((rp, text))
+        elif is_env_file(p.name):
+            env_files.append((rp, text))
+        elif is_compose_file(p.name):
+            compose_files.append((rp, text))
+
+    # ---------- 2. file & function nodes
+    for rp, f in a.facts.items():
+        layer = "backend" if (f.lang == "python" or f.is_server) else "frontend"
+        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang=f.lang, layer=layer))
+        for fn in f.functions:
+            g.add_node(Node(func_id(rp, fn.qualname), M.FUNC, fn.qualname, file=rp, line=fn.line,
+                            end_line=fn.end_line, lang=f.lang, layer=layer, meta={"tokens": len(fn.tokens)}))
+            g.add_edge(file_id(rp), func_id(rp, fn.qualname), M.CONTAINS)
+
+    # ---------- 3. imports -> file edges + local symbol tables
+    py_modules = _python_module_index(a.facts)
+    symbols: dict[str, dict[str, str]] = {rp: {} for rp in a.facts}        # local name -> func id
+    module_alias: dict[str, dict[str, str]] = {rp: {} for rp in a.facts}   # alias -> file path
+    funcs_by_file = {rp: {fn.qualname: fn for fn in f.functions} for rp, f in a.facts.items()}
+
+    for rp, f in a.facts.items():
+        for imp in f.imports:
+            if f.lang == "python":
+                target = _resolve_py(rp, imp.spec, imp.level, py_modules)
+                if imp.module_alias and target:
+                    module_alias[rp][imp.module_alias] = target
+                resolved_all_as_submodules = bool(imp.names)
+                for name, alias in imp.names:
+                    sub = _resolve_py(rp, (imp.spec + "." if imp.spec else "") + name, imp.level, py_modules)
+                    if sub:
+                        module_alias[rp][alias] = sub
+                        g.add_edge(file_id(rp), file_id(sub), M.IMPORTS)
+                    else:
+                        resolved_all_as_submodules = False
+                        if target and name in funcs_by_file.get(target, {}):
+                            fid = func_id(target, name)
+                            symbols[rp][alias] = fid
+                            g.add_edge(file_id(rp), fid, M.USES)
+                if target and not (imp.spec == "" and resolved_all_as_submodules):
+                    g.add_edge(file_id(rp), file_id(target), M.IMPORTS)
+            else:
+                target = _resolve_js(rp, imp.spec, a.facts)
+                if not target:
+                    continue
+                g.add_edge(file_id(rp), file_id(target), M.IMPORTS)
+                if imp.module_alias:
+                    module_alias[rp][imp.module_alias] = target
+                tfuncs = funcs_by_file.get(target, {})
+                for name, alias in imp.names:
+                    if name in tfuncs:
+                        symbols[rp][alias] = func_id(target, name)
+                        g.add_edge(file_id(rp), func_id(target, name), M.USES)
+                    elif name == "default":
+                        module_alias[rp][alias] = target
+
+    # ---------- 4. call graph
+    def scopes(rp: str, f: FileFacts):
+        yield file_id(rp), None, f.module
+        for fn in f.functions:
+            yield func_id(rp, fn.qualname), fn.qualname, fn.usage
+
+    for rp, f in a.facts.items():
+        local = funcs_by_file[rp]
+        for sid, qual, usage in scopes(rp, f):
+            cls = qual.rsplit(".", 1)[0] if qual and "." in qual else None
+            for call in usage.calls:
+                tid = None
+                parts = call.split(".")
+                if len(parts) == 1:
+                    if call in local:
+                        tid = func_id(rp, call)
+                    elif call in symbols[rp]:
+                        tid = symbols[rp][call]
+                elif len(parts) == 2:
+                    head, attr = parts
+                    if head in ("self", "this", "cls") and cls and f"{cls}.{attr}" in local:
+                        tid = func_id(rp, f"{cls}.{attr}")
+                    elif head in module_alias[rp]:
+                        mod = module_alias[rp][head]
+                        if attr in funcs_by_file.get(mod, {}):
+                            tid = func_id(mod, attr)
+                    elif call in local:  # Class.method
+                        tid = func_id(rp, call)
+                if tid and tid != sid:
+                    g.add_edge(sid, tid, M.CALLS)
+
+    # ---------- 5. routes
+    routes: list[tuple[str, str, str]] = []  # (route id, method, normalized path)
+    for rp, f in a.facts.items():
+        for r in f.routes:
+            norm = normalize_path(r.path)
+            if not norm:
+                continue
+            rid = f"route:{r.method} {norm}"
+            g.add_node(Node(rid, M.ROUTE, f"{r.method} {norm}", file=rp, line=r.line, lang=f.lang,
+                            layer="backend", meta={"raw_path": r.path, "method": r.method}))
+            routes.append((rid, r.method, norm))
+            handler = None
+            if r.handler:
+                if r.handler in funcs_by_file[rp]:
+                    handler = func_id(rp, r.handler)
+                elif r.handler in symbols[rp]:
+                    handler = symbols[rp][r.handler]
+            g.add_edge(rid, handler or file_id(rp), M.HANDLED_BY)
+
+    # ---------- 6. http calls -> routes
+    request_links: list[tuple[str, str, str]] = []  # (scope id, route id, file)
+    for rp, f in a.facts.items():
+        for sid, _qual, usage in scopes(rp, f):
+            for method, raw, line in usage.http:
+                if _is_external(raw):
+                    continue
+                norm = normalize_path(raw)
+                if not norm:
+                    continue
+                exact = [r for r in routes if r[2] == norm]
+                fuzzy = [r for r in routes if r not in exact and paths_match(r[2], norm)]
+                same_method = [r for r in exact + fuzzy if r[1] == method]
+                if same_method:
+                    for rid, _m, rpath in same_method:
+                        g.add_edge(sid, rid, M.REQUESTS, "high" if rpath == norm else "medium")
+                        request_links.append((sid, rid, rp))
+                elif exact or fuzzy:
+                    rid = (exact or fuzzy)[0][0]
+                    g.add_edge(sid, rid, M.REQUESTS, "low")
+                    request_links.append((sid, rid, rp))
+                    g.warnings.append(Warning(
+                        "method_mismatch", "high",
+                        f"{rp}:{line} calls {method} {norm} but backend only defines "
+                        f"{', '.join(sorted({r[1] for r in exact + fuzzy}))} for this path.", sid))
+                elif routes:
+                    ghost = f"route:{method} {norm}"
+                    g.add_node(Node(ghost, M.ROUTE, f"{method} {norm}", layer="backend",
+                                    meta={"missing": True, "method": method, "raw_path": raw}))
+                    g.add_edge(sid, ghost, M.REQUESTS, "low")
+                    g.warnings.append(Warning(
+                        "missing_endpoint", "high",
+                        f"{rp}:{line} calls {method} {norm} but no backend route matches it (already broken?).",
+                        sid))
+    requested = {e.target for e in g.edges if e.kind == M.REQUESTS}
+    for rid, method, path in routes:
+        if rid not in requested and any(f.lang != "python" and not f.is_server for f in a.facts.values()):
+            g.warnings.append(Warning("unused_route", "low", f"Route {method} {path} is never called from the scanned frontend.", rid))
+
+    # ---------- 7. env vars
+    env_defined: dict[str, list[str]] = defaultdict(list)
+    for rp, text in env_files:
+        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang="env", layer="config"))
+        for m in _ENV_LINE.finditer(text):
+            key = m.group(1)
+            line = text.count("\n", 0, m.start()) + 1
+            g.add_node(Node(f"env:{key}", M.ENV, key, file=rp, line=line, layer="config"))
+            g.add_edge(f"env:{key}", file_id(rp), M.DEFINES)
+            env_defined[key].append(rp)
+    env_used: set[str] = set()
+    for rp, text in compose_files:
+        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang="yaml", layer="config"))
+        for m in _COMPOSE_VAR.finditer(text):
+            key = m.group(1)
+            g.add_node(Node(f"env:{key}", M.ENV, key, layer="config"))
+            g.add_edge(file_id(rp), f"env:{key}", M.READS_ENV)
+            env_used.add(key)
+    for rp, f in a.facts.items():
+        for sid, _q, usage in scopes(rp, f):
+            for key, line in usage.env.items():
+                g.add_node(Node(f"env:{key}", M.ENV, key, layer="config"))
+                g.add_edge(sid, f"env:{key}", M.READS_ENV)
+                env_used.add(key)
+    if env_files:
+        for key in sorted(env_used):
+            if key not in env_defined and key not in ("NODE_ENV", "PATH", "HOME", "PORT"):
+                g.warnings.append(Warning("undefined_env", "medium",
+                                          f"Environment variable {key} is read in code but not defined in any .env file.",
+                                          f"env:{key}"))
+        for key in sorted(env_defined):
+            if key not in env_used:
+                g.warnings.append(Warning("unused_env", "low",
+                                          f"{key} is defined in {', '.join(env_defined[key])} but never read.",
+                                          f"env:{key}"))
+
+    # ---------- 8. database schema & queries
+    columns_of: dict[str, set[str]] = defaultdict(set)
+    for rp, text in schema_files:
+        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang="sql", layer="database"))
+        for table, tline, cols in parse_schema(text):
+            tid = f"table:{table}"
+            g.add_node(Node(tid, M.TABLE, table, file=rp, line=tline, lang="sql", layer="database"))
+            g.add_edge(tid, file_id(rp), M.DEFINES)
+            for col, cline in cols:
+                cid = f"column:{table}.{col}"
+                g.add_node(Node(cid, M.COLUMN, f"{table}.{col}", file=rp, line=cline, lang="sql", layer="database"))
+                g.add_edge(cid, tid, M.BELONGS_TO)
+                columns_of[table].add(col)
+    has_schema = bool(columns_of)
+    scope_tables: dict[str, set[str]] = defaultdict(set)
+    for rp, f in a.facts.items():
+        for sid, _q, usage in scopes(rp, f):
+            for sql, line in usage.sql:
+                tables = set(sql_tables(sql))
+                words = sql_words(sql)
+                for t in tables:
+                    tid = f"table:{t}"
+                    if tid not in g.nodes:
+                        g.add_node(Node(tid, M.TABLE, t, layer="database", meta={"undeclared": has_schema}))
+                        if has_schema:
+                            g.warnings.append(Warning("unknown_table", "medium",
+                                                      f"{rp}:{line} queries table '{t}' which is not in any schema file.", tid))
+                    g.add_edge(sid, tid, M.QUERIES)
+                    scope_tables[sid].add(t)
+                    for col in columns_of.get(t, ()):
+                        if col in words:
+                            g.add_edge(sid, f"column:{t}.{col}", M.USES_COLUMN)
+            for t in usage.orm_tables:
+                tid = f"table:{t}"
+                g.add_node(Node(tid, M.TABLE, t, layer="database"))
+                g.add_edge(sid, tid, M.QUERIES)
+                scope_tables[sid].add(t)
+
+    # ---------- 9. field-level cross-stack: frontend property access <-> DB columns behind the endpoint
+    out_edges: dict[str, list[M.Edge]] = defaultdict(list)
+    for e in g.edges:
+        out_edges[e.source].append(e)
+
+    def backend_tables(route_id: str) -> set[str]:
+        tables: set[str] = set()
+        frontier = [e.target for e in out_edges.get(route_id, []) if e.kind == M.HANDLED_BY]
+        seen = set(frontier)
+        for _ in range(3):  # handler + two levels of helpers
+            nxt = []
+            for nid in frontier:
+                tables |= scope_tables.get(nid, set())
+                for e in out_edges.get(nid, []):
+                    if e.kind in (M.CALLS, M.USES) and e.target not in seen:
+                        seen.add(e.target)
+                        nxt.append(e.target)
+            frontier = nxt
+        return tables
+
+    scope_usage: dict[str, Usage] = {}
+    for rp, f in a.facts.items():
+        for sid, _q, usage in scopes(rp, f):
+            scope_usage[sid] = usage
+    callers: dict[str, set[str]] = defaultdict(set)
+    for e in g.edges:
+        if e.kind in (M.CALLS, M.USES):
+            callers[e.target].add(e.source)
+
+    for sid, rid, rp in request_links:
+        f = a.facts[rp]
+        if f.lang == "python" or f.is_server:
+            continue
+        # the fetch wrapper + the UI code that calls it (up to 2 levels up)
+        consumers, frontier = {sid}, {sid}
+        for _ in range(2):
+            frontier = {c for x in frontier for c in callers.get(x, ())} - consumers
+            consumers |= frontier
+        for t in backend_tables(rid):
+            for col in columns_of.get(t, ()):
+                for cid in consumers:
+                    u = scope_usage.get(cid)
+                    if u is not None and col in u.props:
+                        g.add_edge(cid, f"column:{t}.{col}", M.FIELD_USE,
+                                   "low" if col in GENERIC_FIELDS else "medium")
+
+    # ---------- 10. structural clones
+    sigs = [FuncSig(func_id(rp, fn.qualname), f.lang, fn.tokens) for rp, f in a.facts.items() for fn in f.functions]
+    for x, y, kind, sim in detect_clones(sigs):
+        g.clones.append(Clone(x, y, kind, sim))
+
+    # ---------- 11. circular imports
+    for cycle in _cycles(g):
+        files = " -> ".join(c.removeprefix("file:") for c in cycle + [cycle[0]])
+        g.warnings.append(Warning("circular_import", "medium", f"Circular import: {files}", cycle[0]))
+
+    return a
+
+
+# ==================================================================== helpers
+
+def _python_module_index(facts: dict[str, FileFacts]) -> dict[str, list[str]]:
+    idx: dict[str, list[str]] = defaultdict(list)
+    for rp, f in facts.items():
+        if f.lang != "python":
+            continue
+        parts = rp[:-3].split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        for i in range(len(parts)):
+            idx[".".join(parts[i:])].append(rp)
+    return idx
+
+
+def _resolve_py(importer: str, spec: str, level: int, idx: dict[str, list[str]]) -> str | None:
+    if level:
+        base = importer.split("/")[:-1]
+        if level > 1:
+            base = base[: len(base) - (level - 1)]
+        full = ".".join(base + ([spec] if spec else []))
+        cands = idx.get(full, [])
+        exact = [c for c in cands if c[:-3].replace("/__init__", "").replace("/", ".") == full]
+        return (exact or cands or [None])[0]
+    if not spec:
+        return None
+    cands = idx.get(spec, [])
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    top = importer.split("/")[0]
+    same = [c for c in cands if c.split("/")[0] == top]
+    return sorted(same or cands, key=len)[0]
+
+
+def _resolve_js(importer: str, spec: str, facts: dict[str, FileFacts]) -> str | None:
+    if spec.startswith("."):
+        base = posixpath.normpath(posixpath.join(posixpath.dirname(importer), spec))
+        bases = [base]
+    elif spec.startswith(("@/", "~/")):
+        rest = spec[2:]
+        top = importer.split("/")[0]
+        bases = [f"{top}/src/{rest}", f"src/{rest}", rest]
+    else:
+        return None
+    for b in bases:
+        for ext in JS_RESOLVE_EXT:
+            cand = b + ext
+            if cand in facts:
+                return cand
+    return None
+
+
+def _is_external(raw: str) -> bool:
+    m = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://([^/:]+)", raw.strip())
+    if not m:
+        return False
+    return m.group(1) not in ("localhost", "127.0.0.1", "0.0.0.0", "{}")
+
+
+def _cycles(g: Graph) -> list[list[str]]:
+    """Tarjan SCC over file->file import edges; returns cycles (SCCs of size > 1)."""
+    adj: dict[str, list[str]] = defaultdict(list)
+    for e in g.edges:
+        if e.kind == M.IMPORTS:
+            adj[e.source].append(e.target)
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on: set[str] = set()
+    stack: list[str] = []
+    out: list[list[str]] = []
+    counter = [0]
+
+    def strong(v: str) -> None:
+        # iterative Tarjan to avoid recursion limits on big repos
+        work = [(v, iter(adj.get(v, [])))]
+        index[v] = low[v] = counter[0]; counter[0] += 1
+        stack.append(v); on.add(v)
+        while work:
+            node, it = work[-1]
+            advanced = False
+            for w in it:
+                if w not in index:
+                    index[w] = low[w] = counter[0]; counter[0] += 1
+                    stack.append(w); on.add(w)
+                    work.append((w, iter(adj.get(w, []))))
+                    advanced = True
+                    break
+                elif w in on:
+                    low[node] = min(low[node], index[w])
+            if advanced:
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                comp = []
+                while True:
+                    w = stack.pop(); on.discard(w); comp.append(w)
+                    if w == node:
+                        break
+                if len(comp) > 1:
+                    out.append(sorted(comp))
+
+    for v in list(adj):
+        if v not in index:
+            strong(v)
+    return out

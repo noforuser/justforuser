@@ -1,0 +1,430 @@
+"""FastAPI server exposing analysis, authentication, OAuth2, PATs, and tamper-evident audit logs."""
+from __future__ import annotations
+
+import os
+import threading
+import urllib.parse
+from pathlib import Path
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from engine import analyze
+from engine.analyzer import Analysis
+from server.security import SESSION_TTL_SECONDS, AuthUser, SecurityStore
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIST = REPO_ROOT / "web" / "dist"
+COOKIE_NAME = "jfu_session"
+
+
+class ProjectSwitch(BaseModel):
+    path: str
+
+
+class RegisterBody(BaseModel):
+    email: str
+    username: str
+    password: str
+    preferred_lang: str = "auto"
+
+
+class LoginBody(BaseModel):
+    identifier: str
+    password: str
+    client_type: str = "web"
+
+
+class LangBody(BaseModel):
+    preferred_lang: str
+
+
+class TokenCreateBody(BaseModel):
+    label: str = "VS Code Extension"
+
+
+def _client_ip(req: Request) -> str:
+    return req.client.host if req.client else "127.0.0.1"
+
+
+def _extract_token(req: Request) -> str | None:
+    auth = req.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return req.cookies.get(COOKIE_NAME)
+
+
+def _oauth_configured() -> dict[str, bool]:
+    return {
+        "github": bool(os.getenv("GITHUB_CLIENT_ID") and os.getenv("GITHUB_CLIENT_SECRET")),
+        "google": bool(os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET")),
+    }
+
+
+def create_app(
+    project: str | Path,
+    *,
+    db_path: Path | None = None,
+    require_auth: bool = True,
+    public_demo: bool | None = None,
+) -> FastAPI:
+    initial_root = Path(project).resolve()
+    is_public_demo = (
+        public_demo
+        if public_demo is not None
+        else os.getenv("JFU_PUBLIC_DEMO", "").lower() in ("1", "true", "yes")
+    )
+    demo_login_enabled = is_public_demo or os.getenv("JFU_DEMO_LOGIN", "1").lower() in ("1", "true", "yes")
+    allowed_demo_roots = {
+        initial_root,
+        REPO_ROOT.resolve(),
+        (REPO_ROOT / "examples" / "demo-shop").resolve(),
+    }
+    store = SecurityStore(db_path=db_path)
+    state: dict[str, object] = {"root": initial_root, "a": analyze(initial_root)}
+    lock = threading.Lock()
+
+    app = FastAPI(title="justforuser", version="0.2.0")
+    app.state.security = store
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def current() -> Analysis:
+        return state["a"]  # type: ignore[return-value]
+
+    def get_optional_user(req: Request) -> tuple[AuthUser, str] | None:
+        return store.authenticate_token(_extract_token(req))
+
+    def require_user(req: Request) -> tuple[AuthUser | None, str]:
+        found = get_optional_user(req)
+        if found:
+            return found
+        if not require_auth:
+            return None, "anonymous"
+        raise HTTPException(401, "Authentication required")
+
+    def _set_session_cookie(resp: Response, token: str) -> None:
+        resp.set_cookie(
+            key=COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+
+    # ================================================================ AUTH & AUDIT
+
+    @app.get("/api/auth/status")
+    def auth_status(req: Request) -> dict:
+        found = get_optional_user(req)
+        return {
+            "auth_required": require_auth,
+            "has_users": store.has_any_user(),
+            "user": found[0].to_dict() if found else None,
+            "client_type": found[1] if found else None,
+            "oauth": _oauth_configured(),
+            "public_demo": is_public_demo,
+            "demo_login_enabled": demo_login_enabled,
+        }
+
+    @app.post("/api/auth/demo-login")
+    def auth_demo_login(req: Request, resp: Response) -> dict:
+        if not demo_login_enabled:
+            raise HTTPException(403, "Demo login is disabled")
+        user, token = store.login_demo_guest(ip_address=_client_ip(req))
+        _set_session_cookie(resp, token)
+        return {"user": user.to_dict(), "token": token}
+
+    @app.post("/api/auth/register")
+    def auth_register(body: RegisterBody, req: Request, resp: Response) -> dict:
+        try:
+            user, token = store.register_local(
+                email=body.email,
+                username=body.username,
+                password=body.password,
+                preferred_lang=body.preferred_lang if body.preferred_lang in ("auto", "tr", "en") else "auto",
+                ip_address=_client_ip(req),
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        _set_session_cookie(resp, token)
+        return {"user": user.to_dict(), "token": token}
+
+    @app.post("/api/auth/login")
+    def auth_login(body: LoginBody, req: Request, resp: Response) -> dict:
+        try:
+            user, token = store.login_local(
+                identifier=body.identifier,
+                password=body.password,
+                client_type=body.client_type,
+                ip_address=_client_ip(req),
+                user_agent=req.headers.get("User-Agent"),
+            )
+        except PermissionError as e:
+            code = 429 if str(e) == "rate_limited" else 401
+            raise HTTPException(code, str(e))
+        _set_session_cookie(resp, token)
+        return {"user": user.to_dict(), "token": token}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(req: Request, resp: Response) -> dict:
+        tok = _extract_token(req)
+        if tok:
+            store.logout(tok, ip_address=_client_ip(req))
+        resp.delete_cookie(COOKIE_NAME, path="/")
+        return {"ok": True}
+
+    @app.patch("/api/auth/preferences")
+    def update_prefs(body: LangBody, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        user, _ = auth
+        if not user:
+            raise HTTPException(401, "Authentication required")
+        try:
+            updated = store.update_language(user.id, body.preferred_lang)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"user": updated.to_dict()}
+
+    @app.get("/api/auth/tokens")
+    def list_tokens(auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        user, _ = auth
+        if not user:
+            raise HTTPException(401, "Authentication required")
+        return {"tokens": store.list_pats(user.id)}
+
+    @app.post("/api/auth/tokens")
+    def create_token(
+        body: TokenCreateBody,
+        req: Request,
+        auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        user, _ = auth
+        if not user:
+            raise HTTPException(401, "Authentication required")
+        return store.create_pat(user, body.label, ip_address=_client_ip(req))
+
+    @app.delete("/api/auth/tokens/{token_id}")
+    def revoke_token(
+        token_id: int,
+        req: Request,
+        auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        user, _ = auth
+        if not user:
+            raise HTTPException(401, "Authentication required")
+        store.revoke_pat(user, token_id, ip_address=_client_ip(req))
+        return {"ok": True}
+
+    @app.get("/api/auth/audit")
+    def get_audit_logs(auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        user, _ = auth
+        uid = user.id if user else None
+        return {
+            "integrity": store.verify_audit_chain(),
+            "entries": store.list_audit_logs(user_id=uid, limit=100),
+        }
+
+    # ================================================================ OAUTH 2.0
+
+    @app.get("/api/auth/oauth/{provider}/start")
+    def oauth_start(provider: str, req: Request) -> RedirectResponse:
+        base_url = str(req.base_url).rstrip("/")
+        redirect_uri = f"{base_url}/api/auth/oauth/{provider}/callback"
+        st = store.create_oauth_state(provider)
+
+        if provider == "github":
+            cid = os.getenv("GITHUB_CLIENT_ID")
+            if not cid:
+                raise HTTPException(400, "GITHUB_CLIENT_ID not configured")
+            params = urllib.parse.urlencode(
+                {"client_id": cid, "redirect_uri": redirect_uri, "scope": "read:user user:email", "state": st}
+            )
+            return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}")
+
+        if provider == "google":
+            cid = os.getenv("GOOGLE_CLIENT_ID")
+            if not cid:
+                raise HTTPException(400, "GOOGLE_CLIENT_ID not configured")
+            params = urllib.parse.urlencode(
+                {
+                    "client_id": cid,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "scope": "openid email profile",
+                    "state": st,
+                }
+            )
+            return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+
+        raise HTTPException(404, "Unsupported OAuth provider")
+
+    @app.get("/api/auth/oauth/{provider}/callback")
+    def oauth_callback(provider: str, code: str, state: str, req: Request) -> RedirectResponse:
+        if not store.consume_oauth_state(state, provider):
+            raise HTTPException(400, "Invalid or expired OAuth state")
+        base_url = str(req.base_url).rstrip("/")
+        redirect_uri = f"{base_url}/api/auth/oauth/{provider}/callback"
+
+        with httpx.Client(timeout=15) as client:
+            if provider == "github":
+                tok_res = client.post(
+                    "https://github.com/login/oauth/access_token",
+                    headers={"Accept": "application/json"},
+                    data={
+                        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
+                        "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),
+                        "code": code,
+                        "redirect_uri": redirect_uri,
+                    },
+                ).json()
+                access = tok_res.get("access_token")
+                if not access:
+                    raise HTTPException(400, "GitHub token exchange failed")
+                gh_headers = {"Authorization": f"Bearer {access}", "Accept": "application/vnd.github+json"}
+                prof = client.get("https://api.github.com/user", headers=gh_headers).json()
+                email = prof.get("email")
+                if not email:
+                    emails = client.get("https://api.github.com/user/emails", headers=gh_headers).json()
+                    primary = next((e["email"] for e in emails if e.get("primary")), None)
+                    email = primary or f"{prof['id']}@users.noreply.github.com"
+                _user, sess_tok = store.login_or_create_oauth(
+                    provider="github",
+                    sub=str(prof["id"]),
+                    email=email,
+                    username=prof.get("login", "ghuser"),
+                    ip_address=_client_ip(req),
+                )
+            elif provider == "google":
+                tok_res = client.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={
+                        "client_id": os.getenv("GOOGLE_CLIENT_ID", ""),
+                        "client_secret": os.getenv("GOOGLE_CLIENT_SECRET", ""),
+                        "code": code,
+                        "grant_type": "authorization_code",
+                        "redirect_uri": redirect_uri,
+                    },
+                ).json()
+                access = tok_res.get("access_token")
+                if not access:
+                    raise HTTPException(400, "Google token exchange failed")
+                prof = client.get(
+                    "https://www.googleapis.com/oauth2/v3/userinfo",
+                    headers={"Authorization": f"Bearer {access}"},
+                ).json()
+                _user, sess_tok = store.login_or_create_oauth(
+                    provider="google",
+                    sub=str(prof["sub"]),
+                    email=prof["email"],
+                    username=prof.get("name") or prof["email"].split("@")[0],
+                    ip_address=_client_ip(req),
+                )
+            else:
+                raise HTTPException(404, "Unsupported OAuth provider")
+
+        redirect = RedirectResponse(url="/", status_code=302)
+        _set_session_cookie(redirect, sess_tok)
+        return redirect
+
+    # ================================================================ ANALYSIS
+
+    @app.get("/api/analysis")
+    def get_analysis(auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        data = current().to_dict(with_snippets=True)
+        presets = []
+        demo = REPO_ROOT / "examples" / "demo-shop"
+        if demo.is_dir():
+            presets.append({"label": "demo-shop", "path": str(demo)})
+        presets.append({"label": "justforuser", "path": str(REPO_ROOT)})
+        data["presets"] = presets
+        return data
+
+    @app.post("/api/rescan")
+    def rescan(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        user, ctype = auth
+        with lock:
+            root = state["root"]
+            state["a"] = analyze(root)  # type: ignore[arg-type]
+        store.log_event(
+            "scan.rescan",
+            user_id=user.id if user else None,
+            actor=user.username if user else "anonymous",
+            client_type=ctype,
+            ip_address=_client_ip(req),
+            meta={"project": Path(str(state["root"])).name},
+        )
+        return current().stats()
+
+    @app.post("/api/project")
+    def switch_project(
+        body: ProjectSwitch,
+        req: Request,
+        auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        user, ctype = auth
+        target = Path(body.path).expanduser().resolve()
+        if is_public_demo and target not in allowed_demo_roots:
+            store.log_event(
+                "security.sandbox_blocked",
+                user_id=user.id if user else None,
+                actor=user.username if user else "anonymous",
+                client_type=ctype,
+                ip_address=_client_ip(req),
+                meta={"attempted_path": body.path[:80]},
+            )
+            raise HTTPException(403, "Public demo mode restricts scanning to bundled sample repositories")
+        if not target.exists() or not target.is_dir():
+            raise HTTPException(400, f"Directory not found: {body.path}")
+        with lock:
+            state["root"] = target
+            state["a"] = analyze(target)
+        store.log_event(
+            "project.switched",
+            user_id=user.id if user else None,
+            actor=user.username if user else "anonymous",
+            client_type=ctype,
+            ip_address=_client_ip(req),
+            meta={"project": target.name},
+        )
+        return current().stats()
+
+    @app.get("/api/impact")
+    def get_impact(node: str = Query(...), _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        try:
+            return current().impact(node)
+        except KeyError:
+            raise HTTPException(404, f"Unknown node: {node}")
+
+    @app.get("/api/search")
+    def search(q: str = Query(..., min_length=1), _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> list[dict]:
+        return [n.to_dict() for n in current().find(q)]
+
+    @app.get("/api/snippet")
+    def snippet(
+        node: str = Query(...),
+        context: int = 2,
+        _auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        s = current().snippet(node, context=max(0, min(context, 20)))
+        if s is None:
+            raise HTTPException(404, "No source for this node")
+        return s
+
+    if WEB_DIST.exists():
+        app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
+        @app.get("/")
+        def index() -> FileResponse:
+            return FileResponse(WEB_DIST / "index.html")
+
+    return app

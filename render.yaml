@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: justforuser
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: JFU_PUBLIC_DEMO
+        value: "1"
+      - key: JFU_DEMO_LOGIN
+        value: "1"
+      - key: JFU_AUDIT_SECRET
+        generateValue: true
