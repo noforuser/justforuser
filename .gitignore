@@ -16,4 +16,6 @@ vscode-ext/dist/
 *.hmac
 demo-report.html
 justforuser-report.html
+*.tsbuildinfo
 .env
+!examples/**/.env
