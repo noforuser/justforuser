@@ -1,6 +1,8 @@
 # justforuser (`jfu`)
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/noforuser/justforuser)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-justforuser.onrender.com-10b981?style=for-the-badge)](https://justforuser.onrender.com)
+
+> **Try it in your browser:** **[https://justforuser.onrender.com](https://justforuser.onrender.com)** *(Click **"One-Click Reviewer Demo Access"** to explore without registration)*
 
 **Cross-Stack Blast Radius, AST Structural Clone Detection, Tamper-Evident Audit Logs & VS Code / MCP Integration**
 
