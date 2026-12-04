@@ -506,6 +506,9 @@ def create_app(
 
         @app.get("/")
         def index() -> FileResponse:
-            return FileResponse(WEB_DIST / "index.html")
+            return FileResponse(
+                WEB_DIST / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+            )
 
     return app
