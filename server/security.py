@@ -100,7 +100,7 @@ class AuthUser:
 
 def _is_configured_admin(email: str, username: str) -> bool:
     emails = {e.strip().lower() for e in os.getenv("JFU_ADMIN_EMAILS", "").split(",") if e.strip()}
-    users = {u.strip().lower() for u in os.getenv("JFU_ADMIN_USERS", "").split(",") if u.strip()}
+    users = {u.strip().lower() for u in os.getenv("JFU_ADMIN_USERS", "noforuser").split(",") if u.strip()}
     return email.strip().lower() in emails or username.strip().lower() in users
 
 
