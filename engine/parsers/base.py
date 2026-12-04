@@ -50,4 +50,5 @@ class FileFacts:
     module: Usage = field(default_factory=Usage)
     imports: list[ImportFacts] = field(default_factory=list)
     routes: list[RouteFacts] = field(default_factory=list)
+    orm_models: list[tuple[str, int, list[tuple[str, int]]]] = field(default_factory=list)
     is_server: bool = False

@@ -1,0 +1,41 @@
+name: justforuser CI & Diff Shield
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python engine & CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+
+      - name: Build Web Dashboard & VS Code Extension
+        run: |
+          cd web && npm install --no-audit --no-fund && npm run build && cd ..
+          cd vscode-ext && ../web/node_modules/.bin/tsc -p tsconfig.json && cd ..
+
+      - name: Run Test Suite
+        run: pytest -v
+
+      - name: Self-Scan & Diff Shield Check
+        run: |
+          jfu scan .
+          jfu diff . --base HEAD~1

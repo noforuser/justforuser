@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AuthGate, SecurityView } from "./AuthViews";
 import { Graph } from "./Graph";
+import { DiffShieldPanel, WhatIfSandboxPanel } from "./RefactorView";
 import {
   describeNode,
   explainClone,
@@ -93,6 +94,7 @@ export default function App() {
   const [simFilter, setSimFilter] = useState<string>("all");
   const [projectMenu, setProjectMenu] = useState(false);
   const [customPath, setCustomPath] = useState("");
+  const [githubUrl, setGithubUrl] = useState("");
   const [projectErr, setProjectErr] = useState<string | null>(null);
   const [snippetCache, setSnippetCache] = useState<Record<string, Snippet>>(window.__JFU_DATA__?.snippets ?? {});
 
@@ -174,6 +176,32 @@ export default function App() {
     setAuthStatus(st);
     setData(null);
     setView("map");
+  };
+
+  const scanGithubRepo = async () => {
+    if (!githubUrl.trim()) return;
+    setLoading(true);
+    setProjectErr(null);
+    try {
+      const r = await fetch("/api/github-scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: githubUrl.trim() }),
+      });
+      if (!r.ok) {
+        const msg = await r.json().catch(() => ({ detail: r.statusText }));
+        throw new Error(msg.detail ?? r.statusText);
+      }
+      setSelected(null);
+      setActiveCloneIdx(0);
+      setProjectMenu(false);
+      setGithubUrl("");
+      await loadAnalysis(false);
+    } catch (e) {
+      setProjectErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
   };
 
   const switchProject = async (path: string) => {
@@ -327,6 +355,21 @@ export default function App() {
 
             {projectMenu && isLive && (
               <div className="project-popover">
+                <div className="pop-title">
+                  {locale === "tr" ? "GitHub Linki Yapıştır → Anında Tara" : "Paste Public GitHub URL → Instant Scan"}
+                </div>
+                <div className="custom-path-row" style={{ marginBottom: 12 }}>
+                  <input
+                    placeholder="https://github.com/owner/repo"
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && scanGithubRepo()}
+                  />
+                  <button className="btn-primary" onClick={scanGithubRepo} disabled={loading}>
+                    {loading ? "…" : locale === "tr" ? "Tara" : "Scan"}
+                  </button>
+                </div>
+
                 <div className="pop-title">{str.switchFolderTitle}</div>
                 {data.presets && data.presets.length > 0 && (
                   <div className="preset-list">
@@ -641,6 +684,7 @@ export default function App() {
       {view === "simulator" && (
         <SimulatorView
           locale={locale}
+          isLive={isLive}
           data={data}
           idx={idx}
           selected={selected}
@@ -962,6 +1006,7 @@ function InspectorPanel({
 
 function SimulatorView({
   locale,
+  isLive,
   data,
   idx,
   selected,
@@ -972,6 +1017,7 @@ function SimulatorView({
   onOpenTwin,
 }: {
   locale: Locale;
+  isLive: boolean;
   data: AnalysisData;
   idx: GraphIndex;
   selected: string | null;
@@ -981,6 +1027,7 @@ function SimulatorView({
   onOpenInMap: (id: string) => void;
   onOpenTwin: (a: string, b: string) => void;
 }) {
+  const [subMode, setSubMode] = useState<"waves" | "whatif" | "diff">("waves");
   const s = t(locale);
   const kindMeta = getKindMeta(locale);
   const layerMeta = getLayerMeta(locale);
@@ -1006,7 +1053,31 @@ function SimulatorView({
   }, [impact]);
 
   return (
-    <div className="simulator-layout">
+    <div className="sim-outer">
+      <div className="sim-subnav">
+        <div className="seg">
+          <button className={subMode === "waves" ? "on" : ""} onClick={() => setSubMode("waves")}>
+            {locale === "tr" ? "Yayılım Dalgaları" : "Blast Waves"}
+          </button>
+          <button className={subMode === "whatif" ? "on" : ""} onClick={() => setSubMode("whatif")}>
+            {locale === "tr" ? "What-If Refaktör (Sürükle-Bırak)" : "What-If Refactor (Drag & Drop)"}
+          </button>
+          <button className={subMode === "diff" ? "on" : ""} onClick={() => setSubMode("diff")}>
+            {locale === "tr" ? "Git Diff Kalkanı" : "Git Diff Shield"}
+          </button>
+        </div>
+      </div>
+
+      {subMode === "whatif" ? (
+        <div className="audit-scroll" style={{ height: "calc(100vh - 94px)" }}>
+          <WhatIfSandboxPanel locale={locale} data={data} onOpenInMap={onOpenInMap} />
+        </div>
+      ) : subMode === "diff" ? (
+        <div className="audit-scroll" style={{ height: "calc(100vh - 94px)" }}>
+          <DiffShieldPanel locale={locale} isLive={isLive} onOpenInMap={onOpenInMap} />
+        </div>
+      ) : (
+    <div className="simulator-layout" style={{ height: "calc(100vh - 94px)" }}>
       <aside className="sim-picker">
         <div className="sim-picker-head">
           <div className="section-title">{s.simPickTarget}</div>
@@ -1126,6 +1197,8 @@ function SimulatorView({
           <div className="empty-note">—</div>
         )}
       </div>
+    </div>
+      )}
     </div>
   );
 }

@@ -11,11 +11,14 @@ from . import models as M
 from .clones import FuncSig, detect_clones
 from .models import Clone, Graph, Node, Warning
 from .parsers.base import FileFacts, Usage
+from .parsers.go_parser import parse_go
+from .parsers.java_parser import parse_java
 from .parsers.js_parser import parse_js
+from .parsers.prisma_parser import parse_prisma
 from .parsers.python_parser import parse_python
 from .util import (
-    JS_EXT, PY_EXT, SQL_EXT, TS_EXT, discover_files, is_compose_file, is_env_file, normalize_path,
-    parse_schema, paths_match, read_text, rel, sql_tables, sql_words,
+    GO_EXT, JAVA_EXT, JS_EXT, PRISMA_EXT, PY_EXT, SQL_EXT, TS_EXT, discover_files,
+    is_compose_file, is_env_file, normalize_path, parse_schema, paths_match, read_text, rel, sql_tables, sql_words,
 )
 
 JS_RESOLVE_EXT = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"]
@@ -210,6 +213,7 @@ def analyze(root: str | Path) -> Analysis:
     env_files: list[tuple[str, str]] = []
     compose_files: list[tuple[str, str]] = []
     schema_files: list[tuple[str, str]] = []
+    prisma_files: list[tuple[str, str]] = []
 
     # ---------- 1. parse
     for p in discover_files(root):
@@ -225,8 +229,14 @@ def analyze(root: str | Path) -> Analysis:
             if rp.endswith(".d.ts") or ".min." in p.name:
                 continue
             a.facts[rp] = parse_js(rp, text)
+        elif ext in JAVA_EXT:
+            a.facts[rp] = parse_java(rp, text)
+        elif ext in GO_EXT:
+            a.facts[rp] = parse_go(rp, text)
         elif ext in SQL_EXT:
             schema_files.append((rp, text))
+        elif ext in PRISMA_EXT:
+            prisma_files.append((rp, text))
         elif is_env_file(p.name):
             env_files.append((rp, text))
         elif is_compose_file(p.name):
@@ -234,7 +244,7 @@ def analyze(root: str | Path) -> Analysis:
 
     # ---------- 2. file & function nodes
     for rp, f in a.facts.items():
-        layer = "backend" if (f.lang == "python" or f.is_server) else "frontend"
+        layer = "backend" if (f.lang in ("python", "java", "go") or f.is_server) else "frontend"
         g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang=f.lang, layer=layer))
         for fn in f.functions:
             g.add_node(Node(func_id(rp, fn.qualname), M.FUNC, fn.qualname, file=rp, line=fn.line,
@@ -267,6 +277,18 @@ def analyze(root: str | Path) -> Analysis:
                             g.add_edge(file_id(rp), fid, M.USES)
                 if target and not (imp.spec == "" and resolved_all_as_submodules):
                     g.add_edge(file_id(rp), file_id(target), M.IMPORTS)
+            elif f.lang == "java":
+                cls_tail = imp.spec.replace(".", "/") + ".java"
+                jmatch = next((k for k in a.facts if k.endswith(cls_tail)), None)
+                if jmatch:
+                    g.add_edge(file_id(rp), file_id(jmatch), M.IMPORTS)
+                    short = imp.spec.split(".")[-1]
+                    module_alias[rp][short] = jmatch
+            elif f.lang == "go":
+                pkg_tail = "/" + imp.spec.split("/")[-1] + "/"
+                for k, kf in a.facts.items():
+                    if kf.lang == "go" and k != rp and ("/" + k).find(pkg_tail) >= 0:
+                        g.add_edge(file_id(rp), file_id(k), M.IMPORTS)
             else:
                 target = _resolve_js(rp, imp.spec, a.facts)
                 if not target:
@@ -407,19 +429,29 @@ def analyze(root: str | Path) -> Analysis:
                                           f"{key} is defined in {', '.join(env_defined[key])} but never read.",
                                           f"env:{key}"))
 
-    # ---------- 8. database schema & queries
+    # ---------- 8. database schema & queries (SQL + Prisma + SQLAlchemy/JPA ORM)
     columns_of: dict[str, set[str]] = defaultdict(set)
-    for rp, text in schema_files:
-        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang="sql", layer="database"))
-        for table, tline, cols in parse_schema(text):
+
+    def _register_schema(rp: str, lang_tag: str, defs: list[tuple[str, int, list[tuple[str, int]]]], add_file_node: bool = True) -> None:
+        if add_file_node:
+            g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang=lang_tag, layer="database"))
+        for table, tline, cols in defs:
             tid = f"table:{table}"
-            g.add_node(Node(tid, M.TABLE, table, file=rp, line=tline, lang="sql", layer="database"))
+            g.add_node(Node(tid, M.TABLE, table, file=rp, line=tline, lang=lang_tag, layer="database"))
             g.add_edge(tid, file_id(rp), M.DEFINES)
             for col, cline in cols:
                 cid = f"column:{table}.{col}"
-                g.add_node(Node(cid, M.COLUMN, f"{table}.{col}", file=rp, line=cline, lang="sql", layer="database"))
+                g.add_node(Node(cid, M.COLUMN, f"{table}.{col}", file=rp, line=cline, lang=lang_tag, layer="database"))
                 g.add_edge(cid, tid, M.BELONGS_TO)
                 columns_of[table].add(col)
+
+    for rp, text in schema_files:
+        _register_schema(rp, "sql", parse_schema(text), add_file_node=True)
+    for rp, text in prisma_files:
+        _register_schema(rp, "prisma", parse_prisma(text), add_file_node=True)
+    for rp, f in a.facts.items():
+        if f.orm_models:
+            _register_schema(rp, f.lang, f.orm_models, add_file_node=False)
     has_schema = bool(columns_of)
     scope_tables: dict[str, set[str]] = defaultdict(set)
     for rp, f in a.facts.items():
@@ -476,7 +508,7 @@ def analyze(root: str | Path) -> Analysis:
 
     for sid, rid, rp in request_links:
         f = a.facts[rp]
-        if f.lang == "python" or f.is_server:
+        if f.lang in ("python", "java", "go") or f.is_server:
             continue
         # the fetch wrapper + the UI code that calls it (up to 2 levels up)
         consumers, frontier = {sid}, {sid}

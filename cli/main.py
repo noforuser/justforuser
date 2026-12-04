@@ -199,6 +199,39 @@ def serve(path: str, port: int, host: str, no_auth: bool) -> None:
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
+@cli.command(help="Analyze git diff blast radius and detect unupdated structural AST twins.")
+@click.argument("path", type=click.Path(exists=True, file_okay=False), default=".")
+@click.option("--base", default="HEAD~1", show_default=True, help="Git ref to diff against.")
+@click.option("--json", "as_json", is_flag=True, help="Print raw JSON.")
+@click.option("--fail-on-twins", is_flag=True, help="Exit with code 1 if a modified function has an unupdated twin.")
+def diff(path: str, base: str, as_json: bool, fail_on_twins: bool) -> None:
+    from engine.diff_shield import analyze_diff, run_git_diff
+    a = _load(path)
+    raw_diff = run_git_diff(Path(path).resolve(), base=base)
+    res = analyze_diff(a, raw_diff)
+    if as_json:
+        click.echo(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        risk_style = {"high": "bold red", "medium": "yellow", "low": "green"}[res["risk"]]
+        console.print(
+            Panel(
+                f"Changed files: [bold]{len(res['changed_files'])}[/]  ·  Touched symbols: [bold]{len(res['touched_nodes'])}[/]\n"
+                f"Downstream affected: [bold]{len(res['affected'])}[/]  ·  Unupdated twins: [bold]{len(res['unupdated_twins'])}[/]  ·  "
+                f"Risk: [{risk_style}]{res['risk'].upper()}[/]",
+                title=f"Diff Shield ({base})",
+                border_style=risk_style.split()[-1],
+            )
+        )
+        for tw in res["unupdated_twins"]:
+            console.print(
+                f"  [bold red]![/] Modified [bold]{tw['modified_label']}[/] ({tw['modified_file']}) "
+                f"but twin [bold]{tw['twin_label']}[/] ({tw['twin_file']}:{tw['twin_line']}, "
+                f"{tw['similarity']*100:.0f}% {tw['kind']}) was NOT updated!"
+            )
+    if fail_on_twins and res["unupdated_twins"]:
+        sys.exit(1)
+
+
 @cli.command(help="Run Model Context Protocol (MCP) stdio server for VS Code / AI assistants.")
 @click.argument("path", type=click.Path(exists=True, file_okay=False), default=".")
 @click.option("--token", default=None, help="Personal Access Token (jfu_pat_...) for audit logging.")

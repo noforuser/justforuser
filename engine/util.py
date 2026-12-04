@@ -14,7 +14,10 @@ IGNORED_DIRS = {
 PY_EXT = {".py"}
 JS_EXT = {".js", ".jsx", ".mjs", ".cjs"}
 TS_EXT = {".ts", ".tsx", ".mts", ".cts"}
+JAVA_EXT = {".java"}
+GO_EXT = {".go"}
 SQL_EXT = {".sql"}
+PRISMA_EXT = {".prisma"}
 MAX_FILE_BYTES = 1_000_000
 
 
@@ -34,7 +37,11 @@ def discover_files(root: Path) -> list[Path]:
         for fn in filenames:
             p = Path(dirpath) / fn
             ext = p.suffix.lower()
-            if ext in PY_EXT | JS_EXT | TS_EXT | SQL_EXT or is_env_file(fn) or is_compose_file(fn):
+            if (
+                ext in PY_EXT | JS_EXT | TS_EXT | JAVA_EXT | GO_EXT | SQL_EXT | PRISMA_EXT
+                or is_env_file(fn)
+                or is_compose_file(fn)
+            ):
                 try:
                     if p.stat().st_size <= MAX_FILE_BYTES:
                         out.append(p)

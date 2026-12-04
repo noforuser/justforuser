@@ -141,7 +141,7 @@ export function AuthGate({
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="dev@ornek.com"
+                  placeholder="user@example.com"
                 />
               </label>
               <label>
@@ -152,7 +152,7 @@ export function AuthGate({
                   minLength={2}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="umut"
+                  placeholder="username"
                 />
               </label>
             </>
@@ -164,7 +164,7 @@ export function AuthGate({
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="umut / dev@ornek.com"
+                placeholder="username or user@example.com"
               />
             </label>
           )}

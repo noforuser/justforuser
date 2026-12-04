@@ -8,8 +8,11 @@
 
 `justforuser` is a developer analysis platform built to uncover the blind spots that single-language static analyzers miss:
 
-1. **Cross-Stack Blast Radius:** Connects `.env` configuration keys, SQL schema tables & columns, Python/Node backend API routes, and React/TypeScript frontend `fetch` calls in a **unified dependency graph** — showing everything that breaks across layers before you change a line of code.
-2. **AST Structural & Cross-Language Twins:** Strips variable/function identifiers and compares normalized Abstract Syntax Tree (AST) control-flow skeletons (`Python ast` + `Tree-sitter`) to catch duplicated business logic — even across **different programming languages** (e.g., Python backend ↔ TypeScript frontend).
+1. **Cross-Stack Blast Radius:** Connects `.env` configuration keys, SQL / **Prisma** / **SQLAlchemy** / **JPA** schemas, **Python (FastAPI/Flask)**, **Node (Express)**, **Java (Spring Boot)**, and **Go (Gin/Echo/net-http)** backend routes, and **React/TypeScript** frontend `fetch` calls in a **unified dependency graph**.
+2. **AST Structural & Cross-Language Twins:** Strips variable/function identifiers and compares normalized Abstract Syntax Tree (AST) control-flow skeletons (`Python`, `TypeScript/JS`, `Java`, `Go`) to catch duplicated business logic — even across **different programming languages**.
+3. **Instant Public GitHub Repository Scanner:** Paste any public `https://github.com/owner/repo` URL directly into the dashboard switcher to stream, sandbox-extract, and map its architecture in seconds.
+4. **Drag-and-Drop "What-If" Refactor Sandbox:** Simulate moving functions across modules or consolidating structural twins *before* editing code — computing module coupling deltas, circular dependency deltas (Tarjan SCC), and required import rewrites in real time.
+5. **Git Diff & Pull Request Shield (`jfu diff` + GitHub Actions CI):** Maps `git diff` hunks to graph symbols, computes PR blast radius, and flags **Unupdated Twin Alerts** whenever a function is modified while its structural clone elsewhere is forgotten.
 3. **Security, OAuth 2.0 & Tamper-Evident Audit Trail:**
    - Local accounts secured with CSPRNG-salted `scrypt` hashing, constant-time `hmac.compare_digest`, HTTP-only session cookies, and brute-force rate limiting.
    - Built-in **GitHub & Google OAuth 2.0** authorization flows.
@@ -63,6 +66,9 @@ jfu scan examples/demo-shop
 # Inspect cross-stack blast radius + forgotten twins for any symbol, column, route, or .env key:
 jfu impact examples/demo-shop calculate_total
 jfu impact examples/demo-shop users.full_name
+
+# Check commit / PR blast radius and fail CI if a modified function has an unupdated twin:
+jfu diff . --base HEAD~1 --fail-on-twins
 
 # Export a zero-dependency standalone interactive HTML report:
 jfu report examples/demo-shop -o report.html

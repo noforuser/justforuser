@@ -247,9 +247,28 @@ def parse_python(path: str, source: str) -> FileFacts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             handle_func(stmt)
         elif isinstance(stmt, ast.ClassDef):
+            tname: str | None = None
+            tline = stmt.lineno
+            tcols: list[tuple[str, int]] = []
             for sub in stmt.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     handle_func(sub, prefix=stmt.name + ".")
+                elif isinstance(sub, ast.Assign):
+                    for tg in sub.targets:
+                        if isinstance(tg, ast.Name):
+                            if tg.id == "__tablename__":
+                                tname = (_str_value(sub.value) or "").lower() or None
+                            elif isinstance(sub.value, ast.Call):
+                                cname = (_dotted(sub.value.func) or "").split(".")[-1]
+                                if cname in {"Column", "mapped_column", "Field"}:
+                                    tcols.append((tg.id.lower(), sub.lineno))
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                    if isinstance(sub.value, ast.Call):
+                        cname = (_dotted(sub.value.func) or "").split(".")[-1]
+                        if cname in {"Column", "mapped_column", "Field"}:
+                            tcols.append((sub.target.id.lower(), sub.lineno))
+            if tname:
+                facts.orm_models.append((tname, tline, tcols))
             collect_usage(stmt, facts.module, skip_defs=True)
         else:
             collect_usage(stmt, facts.module)

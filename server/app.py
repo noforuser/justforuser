@@ -6,6 +6,7 @@ import threading
 import urllib.parse
 from pathlib import Path
 
+from dotenv import load_dotenv
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,9 +16,13 @@ from pydantic import BaseModel
 
 from engine import analyze
 from engine.analyzer import Analysis
+from engine.diff_shield import analyze_diff, run_git_diff
+from engine.whatif import simulate_merge_twins, simulate_move
+from server.github_scanner import fetch_github_repo
 from server.security import SESSION_TTL_SECONDS, AuthUser, SecurityStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(REPO_ROOT / ".env", override=False)
 WEB_DIST = REPO_ROOT / "web" / "dist"
 COOKIE_NAME = "jfu_session"
 
@@ -45,6 +50,20 @@ class LangBody(BaseModel):
 
 class TokenCreateBody(BaseModel):
     label: str = "VS Code Extension"
+
+
+class GithubScanBody(BaseModel):
+    repo: str
+
+
+class WhatIfMoveBody(BaseModel):
+    node_id: str
+    target_file: str
+
+
+class WhatIfMergeBody(BaseModel):
+    keep_id: str
+    remove_id: str
 
 
 def _client_ip(req: Request) -> str:
@@ -419,6 +438,68 @@ def create_app(
         if s is None:
             raise HTTPException(404, "No source for this node")
         return s
+
+    @app.post("/api/github-scan")
+    def github_scan(
+        body: GithubScanBody,
+        req: Request,
+        auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        user, ctype = auth
+        try:
+            dest, slug = fetch_github_repo(body.repo)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(502, str(e))
+
+        with lock:
+            allowed_demo_roots.add(dest.resolve())
+            state["root"] = dest
+            state["a"] = analyze(dest)
+
+        store.log_event(
+            "github.repo_scanned",
+            user_id=user.id if user else None,
+            actor=user.username if user else "anonymous",
+            client_type=ctype,
+            ip_address=_client_ip(req),
+            meta={"repo": slug},
+        )
+        return {"repo": slug, "stats": current().stats()}
+
+    @app.get("/api/diff")
+    def get_diff_impact(
+        base: str = Query("HEAD~1"),
+        _auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        root_path = Path(str(state["root"]))
+        raw_diff = run_git_diff(root_path, base=base)
+        return analyze_diff(current(), raw_diff)
+
+    @app.post("/api/whatif/move")
+    def whatif_move(
+        body: WhatIfMoveBody,
+        _auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        try:
+            return simulate_move(current(), body.node_id, body.target_file)
+        except KeyError:
+            raise HTTPException(404, f"Unknown node: {body.node_id}")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/whatif/merge-twins")
+    def whatif_merge(
+        body: WhatIfMergeBody,
+        _auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        try:
+            return simulate_merge_twins(current(), body.keep_id, body.remove_id)
+        except KeyError as e:
+            raise HTTPException(404, str(e))
 
     if WEB_DIST.exists():
         app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")

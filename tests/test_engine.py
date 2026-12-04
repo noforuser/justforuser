@@ -171,3 +171,99 @@ def test_public_demo_sandbox_and_demo_login(tmp_path: Path):
     event_types = {e["event_type"] for e in audit["entries"]}
     assert "auth.demo_login" in event_types
     assert "security.sandbox_blocked" in event_types
+
+
+def test_java_go_prisma_and_sqlalchemy_polyglot(tmp_path: Path):
+    # Prisma schema
+    (tmp_path / "schema.prisma").write_text(
+        'model Invoice {\n  id Int @id\n  amount_cents Int\n  @@map("invoices")\n}\n',
+        encoding="utf-8",
+    )
+    # SQLAlchemy model
+    (tmp_path / "models.py").write_text(
+        'class Account:\n    __tablename__ = "accounts"\n    balance = Column("Integer")\n',
+        encoding="utf-8",
+    )
+    # Spring Boot controller querying invoices
+    (tmp_path / "InvoiceController.java").write_text(
+        '@RestController\n@RequestMapping("/api")\npublic class InvoiceController {\n'
+        '  @GetMapping("/invoices")\n'
+        '  public String list() {\n'
+        '    String q = "SELECT id, amount_cents FROM invoices";\n'
+        '    return System.getenv("BILLING_KEY");\n'
+        '  }\n}\n',
+        encoding="utf-8",
+    )
+    # Go Gin service
+    (tmp_path / "server.go").write_text(
+        'package main\nfunc setup(r Router) {\n  r.POST("/api/pay", handlePay)\n}\n'
+        'func handlePay() string {\n  q := "UPDATE accounts SET balance = 0"\n  return os.Getenv("PAY_SECRET")\n}\n',
+        encoding="utf-8",
+    )
+    # Frontend calling both Java and Go endpoints
+    (tmp_path / "client.ts").write_text(
+        'export async function loadInvoices() { const r = await fetch("/api/invoices"); const d = await r.json(); return d.amount_cents; }\n'
+        'export async function payNow() { return fetch("/api/pay", { method: "POST" }); }\n',
+        encoding="utf-8",
+    )
+
+    a = analyze(tmp_path)
+    assert "table:invoices" in a.graph.nodes
+    assert "column:invoices.amount_cents" in a.graph.nodes
+    assert "table:accounts" in a.graph.nodes
+    assert "column:accounts.balance" in a.graph.nodes
+    assert "route:GET /api/invoices" in a.graph.nodes
+    assert "route:POST /api/pay" in a.graph.nodes
+
+    # Cross-stack blast radius from Prisma column -> Java Spring Boot -> TypeScript UI!
+    imp = a.impact("column:invoices.amount_cents")
+    aff = {x["id"] for x in imp["affected"]}
+    assert "func:InvoiceController.java::InvoiceController.list" in aff
+    assert "route:GET /api/invoices" in aff
+    assert "func:client.ts::loadInvoices" in aff
+
+
+def test_diff_shield_and_whatif_simulator():
+    from engine.diff_shield import analyze_diff
+    from engine.whatif import simulate_merge_twins, simulate_move
+
+    a = analyze(DEMO)
+    sample_diff = (
+        "--- a/backend/pricing.py\n"
+        "+++ b/backend/pricing.py\n"
+        "@@ -10,2 +10,2 @@\n"
+        "+    if subtotal > 750:\n"
+    )
+    dres = analyze_diff(a, sample_diff)
+    assert dres["risk"] == "high"
+    twin_names = {t["twin_label"] for t in dres["unupdated_twins"]}
+    assert "compute_order_sum" in twin_names
+    assert "cartTotal" in twin_names
+
+    mv = simulate_move(a, "func:backend/pricing.py::calculate_total", "backend/shared/pricing_core.py")
+    assert mv["to_file"] == "backend/shared/pricing_core.py"
+    assert any(r["file"] == "backend/main.py" for r in mv["import_rewrites"])
+
+    mg = simulate_merge_twins(
+        a,
+        "func:backend/pricing.py::calculate_total",
+        "func:backend/utils/legacy.py::compute_order_sum",
+    )
+    assert mg["saved_ast_tokens"] >= 20
+    assert any(c["caller"] == "invoice_total" for c in mg["rerouted_callers"])
+
+
+def test_github_zip_slip_protection(tmp_path: Path):
+    import io
+    import zipfile
+    import pytest
+    from server.github_scanner import extract_zip_safely, parse_github_target
+
+    assert parse_github_target("https://github.com/noforuser/justforuser") == ("noforuser", "justforuser", None)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("repo-main/../../escape.py", "print('bad')\n")
+
+    with pytest.raises(ValueError):
+        extract_zip_safely(buf.getvalue(), tmp_path / "extracted")
