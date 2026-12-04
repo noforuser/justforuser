@@ -77,10 +77,14 @@ def _extract_token(req: Request) -> str | None:
     return req.cookies.get(COOKIE_NAME)
 
 
+def _env_clean(key: str) -> str:
+    return os.getenv(key, "").strip()
+
+
 def _oauth_configured() -> dict[str, bool]:
     return {
-        "github": bool(os.getenv("GITHUB_CLIENT_ID") and os.getenv("GITHUB_CLIENT_SECRET")),
-        "google": bool(os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET")),
+        "github": bool(_env_clean("GITHUB_CLIENT_ID") and _env_clean("GITHUB_CLIENT_SECRET")),
+        "google": bool(_env_clean("GOOGLE_CLIENT_ID") and _env_clean("GOOGLE_CLIENT_SECRET")),
     }
 
 
@@ -262,7 +266,7 @@ def create_app(
         st = store.create_oauth_state(provider)
 
         if provider == "github":
-            cid = os.getenv("GITHUB_CLIENT_ID")
+            cid = _env_clean("GITHUB_CLIENT_ID")
             if not cid:
                 raise HTTPException(400, "GITHUB_CLIENT_ID not configured")
             params = urllib.parse.urlencode(
@@ -271,7 +275,7 @@ def create_app(
             return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}")
 
         if provider == "google":
-            cid = os.getenv("GOOGLE_CLIENT_ID")
+            cid = _env_clean("GOOGLE_CLIENT_ID")
             if not cid:
                 raise HTTPException(400, "GOOGLE_CLIENT_ID not configured")
             params = urllib.parse.urlencode(
@@ -300,8 +304,8 @@ def create_app(
                     "https://github.com/login/oauth/access_token",
                     headers={"Accept": "application/json"},
                     data={
-                        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
-                        "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),
+                        "client_id": _env_clean("GITHUB_CLIENT_ID"),
+                        "client_secret": _env_clean("GITHUB_CLIENT_SECRET"),
                         "code": code,
                         "redirect_uri": redirect_uri,
                     },
@@ -327,8 +331,8 @@ def create_app(
                 tok_res = client.post(
                     "https://oauth2.googleapis.com/token",
                     data={
-                        "client_id": os.getenv("GOOGLE_CLIENT_ID", ""),
-                        "client_secret": os.getenv("GOOGLE_CLIENT_SECRET", ""),
+                        "client_id": _env_clean("GOOGLE_CLIENT_ID"),
+                        "client_secret": _env_clean("GOOGLE_CLIENT_SECRET"),
                         "code": code,
                         "grant_type": "authorization_code",
                         "redirect_uri": redirect_uri,
