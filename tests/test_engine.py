@@ -153,10 +153,14 @@ def test_public_demo_sandbox_and_demo_login(tmp_path: Path):
     assert st["public_demo"] is True
     assert st["demo_login_enabled"] is True
 
-    # 1-click reviewer demo login succeeds and creates real audit record
+    # 1-click reviewer demo login succeeds and has 'demo' role
     dl = client.post("/api/auth/demo-login")
     assert dl.status_code == 200
     assert dl.json()["user"]["username"] == "demo-reviewer"
+    assert dl.json()["user"]["role"] == "demo"
+
+    # Non-admin (demo) cannot read audit logs -> 403 Forbidden
+    assert client.get("/api/auth/audit").status_code == 403
 
     # Switching to allowed preset (REPO_ROOT) succeeds
     ok_sw = client.post("/api/project", json={"path": str(ROOT)})
@@ -166,11 +170,31 @@ def test_public_demo_sandbox_and_demo_login(tmp_path: Path):
     bad_sw = client.post("/api/project", json={"path": str(tmp_path)})
     assert bad_sw.status_code == 403
 
-    audit = client.get("/api/auth/audit").json()
+    # First registered real user gets 'admin' role and can inspect audit logs
+    admin_client = TestClient(app)
+    reg_admin = admin_client.post(
+        "/api/auth/register",
+        json={"email": "owner@example.com", "username": "owner", "password": "OwnerPassword123!"},
+    )
+    assert reg_admin.status_code == 200
+    assert reg_admin.json()["user"]["role"] == "admin"
+
+    audit = admin_client.get("/api/auth/audit").json()
     assert audit["integrity"]["valid"] is True
     event_types = {e["event_type"] for e in audit["entries"]}
     assert "auth.demo_login" in event_types
     assert "security.sandbox_blocked" in event_types
+    assert "security.admin_access_denied" in event_types
+
+    # Second registered user gets 'user' role and is blocked from audit logs (403)
+    user_client = TestClient(app)
+    reg_user = user_client.post(
+        "/api/auth/register",
+        json={"email": "guest2@example.com", "username": "guest2", "password": "GuestPassword123!"},
+    )
+    assert reg_user.status_code == 200
+    assert reg_user.json()["user"]["role"] == "user"
+    assert user_client.get("/api/auth/audit").status_code == 403
 
 
 def test_java_go_prisma_and_sqlalchemy_polyglot(tmp_path: Path):

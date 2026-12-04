@@ -251,16 +251,21 @@ export function SecurityView({
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const isAdmin = user.role === "admin";
+
   const refreshAll = useCallback(async () => {
-    const [tr, ar] = await Promise.all([fetch("/api/auth/tokens"), fetch("/api/auth/audit")]);
+    const tr = await fetch("/api/auth/tokens");
     if (tr.ok) {
       const tb = await tr.json();
       setTokens(tb.tokens ?? []);
     }
-    if (ar.ok) {
-      setAudit(await ar.json());
+    if (isAdmin) {
+      const ar = await fetch("/api/auth/audit");
+      if (ar.ok) {
+        setAudit(await ar.json());
+      }
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     refreshAll();
@@ -376,7 +381,8 @@ export function SecurityView({
           )}
         </section>
 
-        {/* ---- HASH-CHAINED AUDIT LOGS ---- */}
+        {/* ---- HASH-CHAINED AUDIT LOGS (ADMIN ONLY) ---- */}
+        {isAdmin && (
         <section className="audit-section">
           <div className="sec-log-header">
             <h3>{s.auditChainTitle}</h3>
@@ -417,6 +423,7 @@ export function SecurityView({
             ))}
           </div>
         </section>
+        )}
       </div>
     </div>
   );

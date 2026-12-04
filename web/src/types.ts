@@ -93,6 +93,7 @@ export interface UserProfile {
   id: number;
   email: string;
   username: string;
+  role: "admin" | "user" | "demo";
   oauth_provider: string | null;
   preferred_lang: LangPref;
   created_at: string;

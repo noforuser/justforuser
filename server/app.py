@@ -249,12 +249,24 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/auth/audit")
-    def get_audit_logs(auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
-        user, _ = auth
-        uid = user.id if user else None
+    def get_audit_logs(
+        req: Request,
+        auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        user, ctype = auth
+        if require_auth and (not user or user.role != "admin"):
+            store.log_event(
+                "security.admin_access_denied",
+                user_id=user.id if user else None,
+                actor=user.username if user else "anonymous",
+                client_type=ctype,
+                ip_address=_client_ip(req),
+                meta={"endpoint": "/api/auth/audit"},
+            )
+            raise HTTPException(403, "Administrator access required to view audit logs")
         return {
             "integrity": store.verify_audit_chain(),
-            "entries": store.list_audit_logs(user_id=uid, limit=100),
+            "entries": store.list_audit_logs(user_id=None, limit=120),
         }
 
     # ================================================================ OAUTH 2.0

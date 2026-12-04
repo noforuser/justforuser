@@ -81,6 +81,7 @@ class AuthUser:
     id: int
     email: str
     username: str
+    role: str
     oauth_provider: str | None
     preferred_lang: str
     created_at: str
@@ -90,10 +91,17 @@ class AuthUser:
             "id": self.id,
             "email": self.email,
             "username": self.username,
+            "role": self.role,
             "oauth_provider": self.oauth_provider,
             "preferred_lang": self.preferred_lang,
             "created_at": self.created_at,
         }
+
+
+def _is_configured_admin(email: str, username: str) -> bool:
+    emails = {e.strip().lower() for e in os.getenv("JFU_ADMIN_EMAILS", "").split(",") if e.strip()}
+    users = {u.strip().lower() for u in os.getenv("JFU_ADMIN_USERS", "").split(",") if u.strip()}
+    return email.strip().lower() in emails or username.strip().lower() in users
 
 
 class SecurityStore:
@@ -134,6 +142,7 @@ class SecurityStore:
                     email TEXT NOT NULL UNIQUE,
                     username TEXT NOT NULL UNIQUE,
                     password_hash TEXT,
+                    role TEXT NOT NULL DEFAULT 'user',
                     oauth_provider TEXT,
                     oauth_sub TEXT,
                     preferred_lang TEXT NOT NULL DEFAULT 'auto',
@@ -178,6 +187,12 @@ class SecurityStore:
                 );
                 """
             )
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(users)").fetchall()}
+            if "role" not in cols:
+                c.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+                c.execute(
+                    "UPDATE users SET role = 'admin' WHERE id = (SELECT MIN(id) FROM users WHERE oauth_provider IS NULL OR oauth_provider != 'demo')"
+                )
 
     # ------------------------------------------------------------ Audit Chain
 
@@ -317,6 +332,7 @@ class SecurityStore:
             id=row["id"],
             email=row["email"],
             username=row["username"],
+            role=row["role"] if "role" in row.keys() else "user",
             oauth_provider=row["oauth_provider"],
             preferred_lang=row["preferred_lang"],
             created_at=row["created_at"],
@@ -348,12 +364,17 @@ class SecurityStore:
             if exists:
                 raise ValueError("user_exists")
 
+            has_real_user = c.execute(
+                "SELECT 1 FROM users WHERE oauth_provider IS NULL OR oauth_provider != 'demo' LIMIT 1"
+            ).fetchone()
+            role = "admin" if (not has_real_user or _is_configured_admin(email_clean, user_clean)) else "user"
+
             cur = c.execute(
                 """
-                INSERT INTO users (email, username, password_hash, preferred_lang, created_at, last_login_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO users (email, username, password_hash, role, preferred_lang, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (email_clean, user_clean, pw_hash, preferred_lang, now, now),
+                (email_clean, user_clean, pw_hash, role, preferred_lang, now, now),
             )
             uid = int(cur.lastrowid)
             token = self._issue_session_unlocked(c, uid, "web", ip_address, None)
@@ -455,21 +476,27 @@ class SecurityStore:
                 while c.execute("SELECT 1 FROM users WHERE lower(username) = ?", (candidate.lower(),)).fetchone():
                     suffix += 1
                     candidate = f"{base_name}{suffix}"
+                has_real_user = c.execute(
+                    "SELECT 1 FROM users WHERE oauth_provider IS NULL OR oauth_provider != 'demo' LIMIT 1"
+                ).fetchone()
+                role = "admin" if (not has_real_user or _is_configured_admin(email_clean, candidate)) else "user"
                 cur = c.execute(
                     """
-                    INSERT INTO users (email, username, oauth_provider, oauth_sub, preferred_lang, created_at, last_login_at)
-                    VALUES (?, ?, ?, ?, 'auto', ?, ?)
+                    INSERT INTO users (email, username, role, oauth_provider, oauth_sub, preferred_lang, created_at, last_login_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (email_clean, candidate, provider, sub, now, now),
+                    (email_clean, candidate, role, provider, sub, 'auto', now, now),
                 )
                 uid = int(cur.lastrowid)
                 row = c.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
             else:
                 uid = row["id"]
+                new_role = "admin" if _is_configured_admin(email_clean, row["username"]) else row["role"]
                 c.execute(
-                    "UPDATE users SET last_login_at = ?, oauth_provider = COALESCE(oauth_provider, ?), oauth_sub = COALESCE(oauth_sub, ?) WHERE id = ?",
-                    (now, provider, sub, uid),
+                    "UPDATE users SET last_login_at = ?, role = ?, oauth_provider = COALESCE(oauth_provider, ?), oauth_sub = COALESCE(oauth_sub, ?) WHERE id = ?",
+                    (now, new_role, provider, sub, uid),
                 )
+                row = c.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
 
             token = self._issue_session_unlocked(c, uid, "web", ip_address, None)
             self._append_log_unlocked(
@@ -492,8 +519,8 @@ class SecurityStore:
             if row is None:
                 cur = c.execute(
                     """
-                    INSERT INTO users (email, username, oauth_provider, preferred_lang, created_at, last_login_at)
-                    VALUES (?, ?, 'demo', 'en', ?, ?)
+                    INSERT INTO users (email, username, role, oauth_provider, preferred_lang, created_at, last_login_at)
+                    VALUES (?, ?, 'demo', 'demo', 'en', ?, ?)
                     """,
                     (demo_email, demo_user, now, now),
                 )

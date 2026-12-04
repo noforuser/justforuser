@@ -421,15 +421,20 @@ export default function App() {
             <span>{str.navAudit}</span>
             {data.warnings.length > 0 && <span className="tab-count">{data.warnings.length}</span>}
           </button>
-          {isLive && authStatus?.user && (
+          {isLive && authStatus?.user && authStatus.user.role !== "demo" && (
             <button className={view === "security" ? "nav-tab active" : "nav-tab"} onClick={() => setView("security")}>
               <IconLock />
-              <span>{str.navSecurity}</span>
+              <span>{authStatus.user.role === "admin" ? str.navSecurity : str.navAccount}</span>
             </button>
           )}
         </nav>
 
         <div className="topbar-right">
+          {isLive && authStatus?.user?.role === "demo" && (
+            <button className="btn-ghost" onClick={handleLogout}>
+              {str.signOut}
+            </button>
+          )}
           <div className="lang-pill">
             <IconGlobe />
             <select
