@@ -131,13 +131,15 @@ export function AuthGate({
           </div>
         )}
 
-        <form className="auth-form" onSubmit={submit}>
+        <form className="auth-form" onSubmit={submit} autoComplete="off">
           {mode === "register" ? (
             <>
               <label>
                 <span>{s.labelEmail}</span>
                 <input
                   type="email"
+                  name="jfu_reg_email"
+                  autoComplete="off"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -148,6 +150,8 @@ export function AuthGate({
                 <span>{s.labelUsername}</span>
                 <input
                   type="text"
+                  name="jfu_reg_user"
+                  autoComplete="off"
                   required
                   minLength={2}
                   value={username}
@@ -161,6 +165,8 @@ export function AuthGate({
               <span>{s.labelIdentifier}</span>
               <input
                 type="text"
+                name="jfu_login_ident"
+                autoComplete="off"
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
@@ -173,6 +179,8 @@ export function AuthGate({
             <span>{s.labelPassword}</span>
             <input
               type="password"
+              name="jfu_auth_pw"
+              autoComplete="new-password"
               required
               minLength={8}
               value={password}
