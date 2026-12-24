@@ -231,6 +231,26 @@ def _node_has_ignore(n: Node, ignore_lines: set[int], blank_or_comment: set[int]
     return False
 
 
+def _collect_tree_syntax_errors(root: Node) -> list[tuple[int, str]]:
+    if not root.has_error:
+        return []
+    out: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+    stack = [root]
+    while stack and len(out) < 5:
+        n = stack.pop()
+        if n.type == "ERROR" or n.is_missing:
+            ln = _line(n)
+            if ln not in seen_lines:
+                seen_lines.add(ln)
+                snippet = _text(n).strip().splitlines()[0][:48] if _text(n).strip() else n.type
+                msg = f"Missing expected syntax near '{snippet}'" if n.is_missing else f"Syntax error near '{snippet}'"
+                out.append((ln, msg))
+        else:
+            stack.extend(reversed(n.children))
+    return out
+
+
 def parse_js(path: str, source: str) -> FileFacts:
     ext = path.rsplit(".", 1)[-1].lower()
     kind = "tsx" if ext == "tsx" else "ts" if ext in ("ts", "mts", "cts") else "js"
@@ -238,6 +258,7 @@ def parse_js(path: str, source: str) -> FileFacts:
     facts = FileFacts(path=path, lang=lang)
     tree = _parser(kind).parse(source.encode("utf-8"))
     facts.has_syntax_error = tree.root_node.has_error
+    facts.syntax_errors = _collect_tree_syntax_errors(tree.root_node)
     ignore_lines, blank_or_comment = _collect_tree_ignore_lines(tree.root_node, source)
 
     inline_handlers: dict[tuple[int, int], str] = {}

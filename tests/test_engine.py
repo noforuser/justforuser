@@ -797,3 +797,57 @@ def test_folder_agnostic_ast_and_graph_stack_inference(tmp_path: Path):
     aff = {x["id"] for x in imp["affected"]}
     assert "route:GET /api/siparis/{}" in aff
     assert "func:backend/Gorunum.tsx::SiparisKarti" in aff
+
+
+def test_in_app_code_editor_diagnostics_and_file_save(tmp_path: Path):
+    proj = tmp_path / "editable_proj"
+    proj.mkdir()
+    broken_py = proj / "service.py"
+    broken_py.write_text("def broken(\n    return 1\n", encoding="utf-8")
+
+    app = create_app(proj, db_path=tmp_path / "edit.db", require_auth=False, desktop_mode=True)
+    client = TestClient(app)
+
+    # 1. Initial analysis reports exact syntax_errors on file:service.py
+    a1 = client.get("/api/analysis").json()
+    fnode1 = next(n for n in a1["nodes"] if n["id"] == "file:service.py")
+    assert len(fnode1["meta"]["syntax_errors"]) == 1
+    assert fnode1["meta"]["syntax_errors"][0]["line"] >= 1
+
+    # 2. Read file via GET /api/file
+    rf = client.get("/api/file", params={"path": "service.py"})
+    assert rf.status_code == 200
+    assert "def broken(" in rf.json()["content"]
+    assert rf.json()["readonly"] is False
+
+    # 3. Path traversal outside project root must be blocked (403)
+    assert client.get("/api/file", params={"path": "../outside.py"}).status_code == 403
+    assert client.put("/api/file", json={"path": "../outside.py", "content": "x=1"}).status_code == 403
+
+    # 4. Cross-origin CSRF write must be blocked (403)
+    assert (
+        client.put(
+            "/api/file",
+            json={"path": "service.py", "content": "def fixed():\n    return 42\n"},
+            headers={"Origin": "https://attacker.example"},
+        ).status_code
+        == 403
+    )
+
+    # 5. Save fixed code via PUT /api/file -> updates disk, re-analyzes immediately, clears syntax_errors, and logs audit event
+    sv = client.put("/api/file", json={"path": "service.py", "content": "def fixed():\n    return 42\n"})
+    assert sv.status_code == 200
+    assert "def fixed():" in broken_py.read_text(encoding="utf-8")
+
+    a2 = client.get("/api/analysis").json()
+    fnode2 = next(n for n in a2["nodes"] if n["id"] == "file:service.py")
+    assert "syntax_errors" not in fnode2["meta"]
+    assert any(n["id"] == "func:service.py::fixed" for n in a2["nodes"])
+
+    logs = app.state.security.list_audit_logs()
+    assert any(e["event_type"] == "file.saved" and e["meta"].get("file") == "service.py" for e in logs)
+
+    # 6. Public demo mode blocks saving files (403)
+    demo_app = create_app(proj, db_path=tmp_path / "demo_ro.db", require_auth=False, public_demo=True)
+    demo_client = TestClient(demo_app)
+    assert demo_client.put("/api/file", json={"path": "service.py", "content": "x=1"}).status_code == 403

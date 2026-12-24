@@ -21,6 +21,7 @@ from engine import analyze
 from engine.analyzer import Analysis
 from engine.cache import AnalysisCache, SessionProjects
 from engine.diff_shield import analyze_diff, run_git_diff
+from engine.util import MAX_FILE_BYTES, is_env_file, read_text, rel
 from engine.whatif import simulate_merge_twins, simulate_move
 from server.github_scanner import MAX_ZIP_BYTES, extract_zip_safely, fetch_github_repo
 from server.security import SESSION_TTL_SECONDS, AuthUser, SecurityStore
@@ -121,6 +122,11 @@ class WhatIfMoveBody(BaseModel):
 class WhatIfMergeBody(BaseModel):
     keep_id: str
     remove_id: str
+
+
+class FileSaveBody(BaseModel):
+    path: str
+    content: str
 
 
 def _client_ip(req: Request) -> str:
@@ -758,6 +764,79 @@ def create_app(
             return simulate_merge_twins(current(req), body.keep_id, body.remove_id)
         except KeyError as e:
             raise HTTPException(404, str(e))
+
+    def _resolve_project_file(req: Request, rel_path: str) -> tuple[Path, Path]:
+        active = _active_root(req)
+        if active is None:
+            raise HTTPException(400, "No project imported yet")
+        active_resolved = active.resolve()
+        cleaned = rel_path.strip().replace("\\", "/").lstrip("/")
+        if not cleaned or "/.git/" in f"/{cleaned}/" or cleaned.startswith(".git/"):
+            raise HTTPException(403, "Invalid file path")
+        target = (active_resolved / cleaned).resolve()
+        if target == active_resolved or not target.is_relative_to(active_resolved):
+            raise HTTPException(403, "File path escapes active project root")
+        return active_resolved, target
+
+    @app.get("/api/file")
+    def read_project_file(
+        req: Request,
+        path: str = Query(..., min_length=1),
+        _auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        active_resolved, target = _resolve_project_file(req, path)
+        if not target.is_file():
+            raise HTTPException(404, f"File not found: {path}")
+        if is_public_demo and is_env_file(target.name):
+            raise HTTPException(403, "Environment files are redacted in public demo mode")
+        if target.stat().st_size > MAX_FILE_BYTES:
+            raise HTTPException(400, "File exceeds 1 MB editor limit")
+        return {
+            "path": rel(active_resolved, target),
+            "content": read_text(target),
+            "readonly": bool(is_public_demo),
+        }
+
+    @app.put("/api/file")
+    def save_project_file(
+        body: FileSaveBody,
+        req: Request,
+        auth: tuple[AuthUser | None, str] = Depends(require_user),
+    ) -> dict:
+        user, ctype = auth
+        if is_public_demo:
+            raise HTTPException(403, "Public demo mode is read-only")
+        origin = req.headers.get("origin")
+        if origin and urllib.parse.urlsplit(origin).netloc != req.headers.get("host"):
+            raise HTTPException(403, "Cross-origin write rejected")
+        active_resolved, target = _resolve_project_file(req, body.path)
+        if not target.is_file():
+            raise HTTPException(404, f"File not found: {body.path}")
+        raw_text = body.content.replace("\r\n", "\n")
+        encoded_check = raw_text.encode("utf-8")
+        if len(encoded_check) > MAX_FILE_BYTES:
+            raise HTTPException(400, "File exceeds 1 MB editor limit")
+
+        # Preserve CRLF if the existing file on disk used CRLF
+        try:
+            existing_bytes = target.read_bytes()
+            use_crlf = b"\r\n" in existing_bytes
+        except OSError:
+            use_crlf = False
+        final_bytes = (raw_text.replace("\n", "\r\n") if use_crlf else raw_text).encode("utf-8")
+        with analysis_cache.lock_for(active_resolved):
+            target.write_bytes(final_bytes)
+        fresh = analysis_cache.get(active_resolved, force=True)
+        rel_str = rel(active_resolved, target)
+        store.log_event(
+            "file.saved",
+            user_id=user.id if user else None,
+            actor=user.username if user else "anonymous",
+            client_type=ctype,
+            ip_address=_client_ip(req),
+            meta={"file": rel_str, "bytes": len(final_bytes)},
+        )
+        return {"ok": True, "path": rel_str, "stats": fresh.stats()}
 
     if WEB_DIST.exists():
         app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")

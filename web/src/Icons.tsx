@@ -158,6 +158,24 @@ export function IconClose(p: P) {
   );
 }
 
+export function IconEdit(p: P) {
+  return (
+    <svg {...base} {...p}>
+      <path d="M11.2 2.3a1.4 1.4 0 0 1 2 2L5.6 11.9 2.5 12.7l.8-3.1 7.9-7.3Z" />
+      <path d="M2.5 14.2h11" />
+    </svg>
+  );
+}
+
+export function IconSave(p: P) {
+  return (
+    <svg {...base} {...p}>
+      <path d="M2.5 3.2c0-.5.4-.9.9-.9h7.8l2.3 2.3v8.2c0 .5-.4.9-.9.9H3.4c-.5 0-.9-.4-.9-.9V3.2Z" />
+      <path d="M5.2 2.3v3.3h5V2.3M4.8 13.7V9.4h6.4v4.3" />
+    </svg>
+  );
+}
+
 export function IconChevron({ open, ...p }: P & { open?: boolean }) {
   return (
     <svg {...base} width={12} height={12} style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform 120ms" }} {...p}>

@@ -3065,6 +3065,290 @@ code,
   font-weight: 600;
 }
 
+/* ======================== IN-APP CODE EDITOR & LIVE DIAGNOSTICS ======================== */
+
+.editor-workspace {
+  display: grid;
+  grid-template-columns: 270px 1fr 330px;
+  height: calc(100vh - 48px);
+  width: 100%;
+  overflow: hidden;
+}
+
+@media (max-width: 1180px) {
+  .editor-workspace {
+    grid-template-columns: 220px 1fr 280px;
+  }
+}
+
+.editor-files {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.editor-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  text-align: left;
+  border-bottom: 1px solid rgba(34, 38, 47, 0.55);
+}
+
+.editor-file-row:hover {
+  background: var(--bg-hover);
+}
+
+.editor-file-row.active {
+  background: var(--bg-elevated);
+  border-left: 2px solid var(--teal);
+  padding-left: 10px;
+}
+
+.ef-names {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.ef-base {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ef-dir {
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ef-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.ef-badge.high {
+  background: rgba(229, 83, 75, 0.18);
+  border: 1px solid rgba(229, 83, 75, 0.42);
+  color: #fca5a5;
+}
+
+.ef-badge.medium {
+  background: rgba(212, 155, 56, 0.16);
+  border: 1px solid rgba(212, 155, 56, 0.4);
+  color: #fcd34d;
+}
+
+.editor-main {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.editor-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.et-left,
+.et-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.et-path {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.et-dirty-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(212, 155, 56, 0.15);
+  border: 1px solid rgba(212, 155, 56, 0.4);
+  color: #fcd34d;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.et-toast {
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.et-toast.ok {
+  background: rgba(70, 167, 88, 0.14);
+  border: 1px solid rgba(70, 167, 88, 0.4);
+  color: #86efac;
+}
+
+.et-toast.err {
+  background: rgba(229, 83, 75, 0.14);
+  border: 1px solid rgba(229, 83, 75, 0.4);
+  color: #fca5a5;
+}
+
+.editor-issue-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  background: rgba(229, 83, 75, 0.06);
+  border-bottom: 1px solid rgba(229, 83, 75, 0.24);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.eis-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.eis-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.eis-pill.high {
+  border-color: rgba(229, 83, 75, 0.45);
+  color: #fca5a5;
+}
+
+.eis-pill.medium {
+  border-color: rgba(212, 155, 56, 0.45);
+  color: #fcd34d;
+}
+
+.editor-surface {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.editor-gutter {
+  width: 62px;
+  flex-shrink: 0;
+  padding: 12px 0 40px;
+  overflow: hidden;
+  background: #0c0e12;
+  border-right: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 20px;
+  user-select: none;
+}
+
+.eg-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 20px;
+  padding: 0 8px 0 6px;
+  color: #4f5768;
+  cursor: pointer;
+}
+
+.eg-line.sev-high {
+  background: rgba(229, 83, 75, 0.16);
+  color: #fca5a5;
+}
+
+.eg-line.sev-medium {
+  background: rgba(212, 155, 56, 0.13);
+  color: #fcd34d;
+}
+
+.eg-line.focused {
+  background: rgba(47, 179, 159, 0.18);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.eg-marker {
+  font-size: 10px;
+  width: 12px;
+}
+
+.eg-num {
+  text-align: right;
+  flex: 1;
+}
+
+.editor-textarea {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 12px 16px 40px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: var(--bg-canvas);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 20px;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+
+.editor-diagnostics {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.diag-fix-note {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-strong);
+  font-size: 11px;
+  color: #86efac;
+  line-height: 1.4;
+}
+
+.diag-selected {
+  border-color: var(--teal) !important;
+  box-shadow: 0 0 0 1px rgba(47, 179, 159, 0.4);
+}
+
 /* Keep the topbar on one line down to the desktop window's 1024px minimum */
 @media (max-width: 1500px) {
   .topbar-right .btn-label {

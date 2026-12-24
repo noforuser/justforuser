@@ -316,8 +316,9 @@ def parse_python(path: str, source: str) -> FileFacts:
     facts = FileFacts(path=path, lang="python")
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+    except SyntaxError as exc:
         facts.has_syntax_error = True
+        facts.syntax_errors.append((exc.lineno or 1, f"SyntaxError: {exc.msg}"))
         return facts
 
     ignore_lines, comment_lines = _extract_ignore_lines(source)

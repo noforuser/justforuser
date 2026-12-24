@@ -72,3 +72,4 @@ class FileFacts:
     dom_globals: set[str] = field(default_factory=set)
     is_server: bool = False
     has_syntax_error: bool = False
+    syntax_errors: list[tuple[int, str]] = field(default_factory=list)

@@ -364,6 +364,8 @@ def analyze(
         fnode.layer = inf.layer
         fnode.meta["role"] = inf.role
         fnode.meta["stack_reasons"] = inf.reasons
+        if f.syntax_errors:
+            fnode.meta["syntax_errors"] = [{"line": ln, "message": msg} for ln, msg in f.syntax_errors]
         if inf.shared_stack:
             fnode.meta["shared_stack"] = True
         for fn in f.functions:
@@ -491,10 +493,17 @@ def analyze(
             g.add_node(Node(f"env:{key}", M.ENV, key, layer="config"))
             g.add_edge(file_id(rp), f"env:{key}", M.READS_ENV)
             env_used.add(key)
+    env_read_sites: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rp, f in a.facts.items():
         for sid, _q, usage in scopes(rp, f):
             for key, line in usage.env.items():
-                g.add_node(Node(f"env:{key}", M.ENV, key, layer="config"))
+                if not any(s["file"] == rp and s["line"] == line for s in env_read_sites[key]):
+                    env_read_sites[key].append({"file": rp, "line": line})
+                enode = g.nodes.get(f"env:{key}")
+                if enode is None:
+                    g.add_node(Node(f"env:{key}", M.ENV, key, layer="config", meta={"read_sites": env_read_sites[key]}))
+                else:
+                    enode.meta["read_sites"] = env_read_sites[key]
                 g.add_edge(sid, f"env:{key}", M.READS_ENV)
                 env_used.add(key)
     if env_files:

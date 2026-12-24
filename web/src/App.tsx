@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AboutModal, WelcomeBanner } from "./AboutModal";
 import { AuthGate, SecurityView } from "./AuthViews";
+import { CodeEditorView, collectProjectDiagnostics } from "./CodeEditorView";
 import { ColorPanel } from "./ColorPanel";
 import { Graph } from "./Graph";
 import { EmptyWorkspaceHub, ImportModal } from "./ImportModal";
@@ -29,6 +30,7 @@ import {
   IconChevron,
   IconClose,
   IconCode,
+  IconEdit,
   IconFolder,
   IconGlobe,
   IconImport,
@@ -54,7 +56,7 @@ import type {
   UserProfile,
 } from "./types";
 
-type MainView = "map" | "simulator" | "twins" | "audit" | "security";
+type MainView = "map" | "simulator" | "editor" | "twins" | "audit" | "security";
 type LeftTab = "tree" | "warnings" | "twins" | "hotspots";
 type RightTab = "impact" | "code";
 
@@ -102,6 +104,8 @@ export default function App() {
 
   const [selected, setSelected] = useState<string | null>(null);
   const [activeCloneIdx, setActiveCloneIdx] = useState<number>(0);
+  const [editorFile, setEditorFile] = useState<string | null>(null);
+  const [editorLine, setEditorLine] = useState<number | null>(null);
 
   const [kinds, setKinds] = useState<Set<string>>(new Set(["func", "route", "table", "env"]));
   const [layers, setLayers] = useState<Set<string>>(new Set(LAYERS));
@@ -454,6 +458,18 @@ export default function App() {
     }
   };
 
+  const openInEditor = (file: string | null | undefined, line?: number | null) => {
+    if (!file) return;
+    setEditorFile(file);
+    setEditorLine(line ?? 1);
+    setView("editor");
+  };
+
+  const editorIssueCount = useMemo(
+    () => (data && !data.empty ? collectProjectDiagnostics(data, locale).length : 0),
+    [data, locale],
+  );
+
   const openTwinPair = (a: string, b: string) => {
     const found = data.clones.findIndex((c) => (c.a === a && c.b === b) || (c.a === b && c.b === a));
     if (found >= 0) setActiveCloneIdx(found);
@@ -538,6 +554,15 @@ export default function App() {
           >
             <IconWave />
             <span>{str.navSimulator}</span>
+          </button>
+          <button
+            className={view === "editor" ? "nav-tab active" : "nav-tab"}
+            onClick={() => setView("editor")}
+            disabled={isEmpty}
+          >
+            <IconEdit />
+            <span>{str.navEditor}</span>
+            {!isEmpty && editorIssueCount > 0 && <span className="tab-count alert">{editorIssueCount}</span>}
           </button>
           <button
             className={view === "twins" ? "nav-tab active" : "nav-tab"}
@@ -861,6 +886,7 @@ export default function App() {
                 snippet={snippetCache[selected]}
                 onSelect={(id) => selectNode(id)}
                 onOpenTwin={openTwinPair}
+                onOpenEditor={openInEditor}
                 onClear={() => setSelected(null)}
               />
             ) : (
@@ -893,6 +919,25 @@ export default function App() {
           onSelect={(id) => setSelected(id)}
           onOpenInMap={(id) => selectNode(id, true)}
           onOpenTwin={openTwinPair}
+          onOpenEditor={openInEditor}
+        />
+      )}
+
+      {/* ======================== VIEW 2B: CODE EDITOR & DIAGNOSTICS ======================== */}
+      {!isEmpty && view === "editor" && (
+        <CodeEditorView
+          colors={colors}
+          locale={locale}
+          isLive={isLive}
+          publicDemo={Boolean(authStatus?.public_demo)}
+          data={data}
+          targetFile={editorFile}
+          targetLine={editorLine}
+          onSelectTarget={(file, ln) => {
+            setEditorFile(file);
+            setEditorLine(ln ?? null);
+          }}
+          onSaved={() => loadAnalysis(false)}
         />
       )}
 
@@ -907,6 +952,7 @@ export default function App() {
           setActiveIdx={setActiveCloneIdx}
           snippets={snippetCache}
           onOpenInMap={(id) => selectNode(id, true)}
+          onOpenEditor={openInEditor}
         />
       )}
 
@@ -919,6 +965,7 @@ export default function App() {
           node={node}
           onSelectInMap={(id) => selectNode(id, true)}
           onOpenTwins={() => setView("twins")}
+          onOpenEditor={openInEditor}
         />
       )}
 
@@ -1051,6 +1098,7 @@ function InspectorPanel({
   snippet,
   onSelect,
   onOpenTwin,
+  onOpenEditor,
   onClear,
 }: {
   colors: CategoryColors;
@@ -1063,6 +1111,7 @@ function InspectorPanel({
   snippet?: Snippet;
   onSelect: (id: string) => void;
   onOpenTwin: (a: string, b: string) => void;
+  onOpenEditor: (file: string | null | undefined, line?: number | null) => void;
   onClear: () => void;
 }) {
   const s = t(locale);
@@ -1086,9 +1135,20 @@ function InspectorPanel({
             <LayerDot colors={colors} layer={target.layer} kind={target.kind} />
             {kindMeta[target.kind]?.singular ?? target.kind}
           </span>
-          <button className="close-btn" onClick={onClear}>
-            {s.clearSelection}
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {target.file && (
+              <button
+                type="button"
+                className="inline-btn"
+                onClick={() => onOpenEditor(target.file, target.line ?? 1)}
+              >
+                {s.openInEditorBtn}
+              </button>
+            )}
+            <button className="close-btn" onClick={onClear}>
+              {s.clearSelection}
+            </button>
+          </div>
         </div>
         <h3 className="insp-title">{target.label}</h3>
         <p className="insp-desc">{describeNode(locale, target)}</p>
@@ -1255,6 +1315,7 @@ function SimulatorView({
   onSelect,
   onOpenInMap,
   onOpenTwin,
+  onOpenEditor,
 }: {
   colors: CategoryColors;
   locale: Locale;
@@ -1269,6 +1330,7 @@ function SimulatorView({
   onSelect: (id: string) => void;
   onOpenInMap: (id: string) => void;
   onOpenTwin: (a: string, b: string) => void;
+  onOpenEditor: (file: string | null | undefined, line?: number | null) => void;
 }) {
   const [subMode, setSubMode] = useState<"waves" | "whatif" | "diff">("waves");
   const [inspectedWaveId, setInspectedWaveId] = useState<string | null>(null);
@@ -1554,6 +1616,20 @@ function SimulatorView({
                         </div>
                       </div>
                       <div className="wd-actions">
+                        {idx.nodes.get(activeAffected.id)?.file && (
+                          <button
+                            type="button"
+                            className="import-cta-btn"
+                            onClick={() =>
+                              onOpenEditor(
+                                idx.nodes.get(activeAffected.id)?.file,
+                                activeDiag.focusLine ?? idx.nodes.get(activeAffected.id)?.line ?? 1,
+                              )
+                            }
+                          >
+                            <span>{s.openInEditorBtn}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn-ghost"
@@ -1711,6 +1787,7 @@ function TwinsStudioView({
   setActiveIdx,
   snippets,
   onOpenInMap,
+  onOpenEditor,
 }: {
   colors: CategoryColors;
   locale: Locale;
@@ -1720,6 +1797,7 @@ function TwinsStudioView({
   setActiveIdx: (i: number) => void;
   snippets: Record<string, Snippet>;
   onOpenInMap: (id: string) => void;
+  onOpenEditor: (file: string | null | undefined, line?: number | null) => void;
 }) {
   const s = t(locale);
   if (data.clones.length === 0) {
@@ -1750,9 +1828,16 @@ function TwinsStudioView({
               · {n?.file}:{n?.line}
             </span>
           </div>
-          <button className="inline-btn" onClick={() => onOpenInMap(id)}>
-            {s.selectInMap}
-          </button>
+          <div style={{ display: "flex", gap: 6 }}>
+            {n?.file && (
+              <button className="inline-btn" onClick={() => onOpenEditor(n.file, n.line ?? 1)}>
+                {s.openInEditorBtn}
+              </button>
+            )}
+            <button className="inline-btn" onClick={() => onOpenInMap(id)}>
+              {s.selectInMap}
+            </button>
+          </div>
         </div>
         <pre className="code-block studio">
           {snip ? (
@@ -1838,6 +1923,7 @@ function AuditReportView({
   node,
   onSelectInMap,
   onOpenTwins,
+  onOpenEditor,
 }: {
   colors: CategoryColors;
   locale: Locale;
@@ -1845,6 +1931,7 @@ function AuditReportView({
   node: (id: string) => GNode | undefined;
   onSelectInMap: (id: string) => void;
   onOpenTwins: () => void;
+  onOpenEditor: (file: string | null | undefined, line?: number | null) => void;
 }) {
   const s = t(locale);
   const layerMeta = getLayerMeta(locale, colors);
@@ -1882,6 +1969,11 @@ function AuditReportView({
                     <div className="ac-header">
                       <span className={`sev-tag ${w.severity}`}>{getSeverityLabel(locale, w.severity)}</span>
                       <h4>{ex.title}</h4>
+                      {linked?.file && (
+                        <button className="inline-btn" onClick={() => onOpenEditor(linked.file, linked.line ?? 1)}>
+                          {s.openInEditorBtn}
+                        </button>
+                      )}
                       {linked && (
                         <button className="inline-btn" onClick={() => onSelectInMap(linked.id)}>
                           {s.showInMap}
