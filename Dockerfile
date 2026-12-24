@@ -17,7 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN useradd -m -u 1000 appuser
 WORKDIR /app
 
-COPY requirements.txt pyproject.toml README.md ./
+COPY requirements.txt pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.txt ./
 COPY engine/ ./engine/
 COPY cli/ ./cli/
 COPY server/ ./server/

@@ -11,12 +11,14 @@ export function AuthGate({
   langPref,
   onChangeLang,
   onAuthenticated,
+  onOpenAbout,
 }: {
   status: AuthStatus;
   locale: Locale;
   langPref: LangPref;
   onChangeLang: (p: LangPref) => void;
   onAuthenticated: (user: UserProfile) => void;
+  onOpenAbout: () => void;
 }) {
   const s = t(locale);
   const allowRegister = !status.public_demo;
@@ -225,6 +227,11 @@ export function AuthGate({
           </button>
         </div>
         {!hasOauth && <p className="oauth-hint muted">{s.oauthNotConfigured}</p>}
+        <div className="auth-footer">
+          <button type="button" className="auth-about muted" onClick={onOpenAbout}>
+            {s.aboutTitle} · 0.4.0 · MIT
+          </button>
+        </div>
       </div>
     </div>
   );

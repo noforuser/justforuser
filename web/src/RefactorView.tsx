@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { LAYER_COLORS } from "./i18n";
+import type { CategoryColors } from "./i18n";
 import type { AnalysisData, GNode, Locale } from "./types";
 import { runMergeSimulation, runMoveSimulation } from "./whatif";
 
@@ -25,10 +25,12 @@ export function WhatIfSandboxPanel({
   locale,
   data,
   onOpenInMap,
+  colors,
 }: {
   locale: Locale;
   data: AnalysisData;
   onOpenInMap: (id: string) => void;
+  colors: CategoryColors;
 }) {
   const tr = locale === "tr";
   const funcs = useMemo(
@@ -98,7 +100,7 @@ export function WhatIfSandboxPanel({
                   className={funcId === f.id ? "tree-row selected" : "tree-row"}
                   style={{ cursor: "grab" }}
                 >
-                  <i className="swatch" style={{ background: LAYER_COLORS[f.layer ?? ""] ?? "#888" }} />
+                  <i className="swatch" style={{ background: f.layer ? colors[f.layer] : "#888" }} />
                   <span className="row-name">{f.label}</span>
                   <span className="mono muted">{f.file}</span>
                 </div>

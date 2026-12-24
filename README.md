@@ -20,7 +20,10 @@
    - **HMAC-SHA256 Hash-Chained Audit Logs:** Every authentication, token, project scan, and MCP tool event links cryptographically to `prev_hash → entry_hash`, making database log tampering immediately detectable.
 7. **VS Code Extension & Model Context Protocol (MCP):**
    - Ships with a cached MCP stdio server (`jfu mcp`) and a native VS Code extension (`vscode-ext/`) providing inline **CodeLens** blast/twin counts, **Problems** diagnostics, an embedded blueprint Webview, and automatic tool registration for VS Code AI assistants.
-8. **Internationalization (`i18n`):** Defaults to **English (`EN`)** with built-in **Turkish (`TR`)** and automatic system-locale switching.
+8. **Native Windows Desktop Edition (`justforuser.exe`), Custom Category Colors & Built-In Licensing:**
+   - Compiles into a standalone single-file Windows desktop application (`pyinstaller justforuser.spec`) powered by Microsoft Edge WebView2 with native folder browsing, PE version metadata, custom multi-resolution `.ico`, and built-in **MIT License & Open-Source Third-Party Notices** viewer (`THIRD_PARTY_NOTICES.txt`).
+   - Users can customize all architectural category colors (`Frontend`, `API / HTTP`, `Backend`, `Database`, `Config`, `Code Twins`) live across the Cytoscape graph, legend, and inspector while preserving curated defaults.
+9. **Internationalization (`i18n`):** Defaults to **English (`EN`)** with built-in **Turkish (`TR`)** and automatic system-locale switching.
 
 ---
 

@@ -107,6 +107,24 @@ export interface AuthStatus {
   oauth: { github: boolean; google: boolean };
   public_demo?: boolean;
   demo_login_enabled?: boolean;
+  desktop_mode?: boolean;
+}
+
+export interface ThirdPartyNotice {
+  name: string;
+  license: string;
+  role: string;
+}
+
+export interface AboutInfo {
+  name: string;
+  version: string;
+  edition: string;
+  copyright: string;
+  license: string;
+  license_text: string;
+  third_party_notices: ThirdPartyNotice[];
+  third_party_full_text?: string;
 }
 
 export interface PatToken {

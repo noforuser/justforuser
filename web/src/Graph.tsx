@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import fcose from "cytoscape-fcose";
-import { getKindMeta, getLayerMeta, LAYER_COLORS, t } from "./i18n";
+import {
+  DEFAULT_CATEGORY_COLORS,
+  getKindMeta,
+  getLayerMeta,
+  mixHex,
+  t,
+  type CategoryColorKey,
+  type CategoryColors,
+} from "./i18n";
 import { IconFit } from "./Icons";
 import type { AnalysisData, GNode, ImpactResult, Locale } from "./types";
 
@@ -9,10 +17,125 @@ cytoscape.use(fcose);
 
 export type LayoutMode = "blueprint" | "force";
 
-function nodeColor(n: GNode): string {
+function nodeColor(n: GNode, colors: CategoryColors): string {
   if (n.meta?.missing) return "#e5534b";
-  if (n.kind === "route") return "#2fb39f";
-  return LAYER_COLORS[n.layer ?? ""] ?? "#8a919e";
+  if (n.kind === "route") return colors.route;
+  return n.layer ? colors[n.layer] : "#8a919e";
+}
+
+function graphStyle(colors: CategoryColors) {
+  // Secondary shades keep their hand-tuned values for default colors and are
+  // derived from the chosen color only once the user customizes it.
+  const shade = (key: CategoryColorKey, original: string, derive: (c: string) => string) =>
+    colors[key] === DEFAULT_CATEGORY_COLORS[key] ? original : derive(colors[key]);
+  const routeFill = shade("route", "#111c1b", (c) => mixHex(c, "#111317", 0.08));
+  const envEdge = shade("config", "#9a7b38", (c) => mixHex(c, "#09090b", 0.72));
+  const twinLabel = shade("twin", "#f28b82", (c) => mixHex(c, "#ffffff", 0.75));
+  const twinFill = shade("twin", "#261416", (c) => mixHex(c, "#14161b", 0.14));
+  const twinNodeText = shade("twin", "#fecdd3", (c) => mixHex(c, "#ffffff", 0.3));
+
+  return [
+    {
+      selector: "node",
+      style: {
+        shape: "round-rectangle",
+        width: "data(w)",
+        height: 30,
+        "background-color": "#14161b",
+        "border-width": 1.3,
+        "border-color": "data(accent)",
+        label: "data(label)",
+        color: "#eceef2",
+        "font-family": '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
+        "font-size": 11,
+        "text-valign": "center",
+        "text-halign": "center",
+        "overlay-opacity": 0,
+      },
+    },
+    {
+      selector: "node.tier-header",
+      style: {
+        width: 260,
+        height: 20,
+        "background-opacity": 0,
+        "border-width": 0,
+        color: "#6d7586",
+        "font-family": 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        "font-size": 10,
+        "font-weight": 600,
+        "letter-spacing": "0.09em",
+      },
+    },
+    { selector: "node.route", style: { "background-color": routeFill, "border-width": 1.6 } },
+    {
+      selector: "node.missing",
+      style: { "background-color": "#221315", "border-style": "dashed", "border-width": 1.8, color: "#fca5a5" },
+    },
+    { selector: "node.file", style: { "background-color": "#101216", "border-style": "dotted", color: "#9ba1ae" } },
+    {
+      selector: "edge",
+      style: {
+        width: 1.25,
+        "line-color": "#2c323e",
+        "target-arrow-color": "#3d4556",
+        "target-arrow-shape": "vee",
+        "arrow-scale": 0.75,
+        "curve-style": "bezier",
+        opacity: 0.85,
+      },
+    },
+    { selector: "edge.requests", style: { "line-color": colors.route, "target-arrow-color": colors.route, width: 1.8 } },
+    {
+      selector: "edge.field_use",
+      style: {
+        "line-color": colors.frontend,
+        "target-arrow-color": colors.frontend,
+        "line-style": "dotted",
+        width: 1.4,
+      },
+    },
+    { selector: "edge.reads_env", style: { "line-color": envEdge, "target-arrow-color": envEdge } },
+    {
+      selector: "edge.conf-low",
+      style: { "line-style": "dashed", "line-color": "#9f3a38", "target-arrow-color": "#9f3a38" },
+    },
+    {
+      selector: "edge.clone",
+      style: {
+        "line-color": colors.twin,
+        "line-style": "dashed",
+        width: 1.9,
+        "target-arrow-shape": "none",
+        "curve-style": "unbundled-bezier",
+        "control-point-distances": [42],
+        label: "data(label)",
+        "font-size": 10,
+        color: twinLabel,
+        "text-background-color": "#09090b",
+        "text-background-opacity": 0.92,
+        "text-background-padding": "3px",
+      },
+    },
+    { selector: ".faded", style: { opacity: 0.16 } },
+    { selector: "node.tier-header.faded", style: { opacity: 0.45 } },
+    {
+      selector: "node.target",
+      style: { "background-color": "#202532", "border-width": 2.4, "border-color": "#f4f5f8", color: "#ffffff" },
+    },
+    {
+      selector: "node.hit",
+      style: { "background-color": "#241b14", "border-width": 2, "border-color": "#e5954b", color: "#fde8d7" },
+    },
+    {
+      selector: "node.twin",
+      style: { "background-color": twinFill, "border-width": 2.2, "border-color": colors.twin, color: twinNodeText },
+    },
+    {
+      selector: "edge.hit",
+      style: { "line-color": "#e5954b", "target-arrow-color": "#e5954b", width: 2.2, opacity: 1 },
+    },
+  ] as never;
 }
 
 interface Props {
@@ -21,6 +144,8 @@ interface Props {
   visibleKinds: Set<string>;
   visibleLayers: Set<string>;
   showClones: boolean;
+  colors: CategoryColors;
+  onCustomizeColor: (key: CategoryColorKey) => void;
   selected: string | null;
   impact: ImpactResult | null;
   onSelect: (id: string | null) => void;
@@ -34,6 +159,8 @@ export function Graph({
   visibleKinds,
   visibleLayers,
   showClones,
+  colors,
+  onCustomizeColor,
   selected,
   impact,
   onSelect,
@@ -45,10 +172,13 @@ export function Graph({
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("blueprint");
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
+  // Read by the build effect so a color change restyles in place instead of rebuilding.
+  const colorsRef = useRef(colors);
+  colorsRef.current = colors;
 
   const str = t(locale);
   const kindMeta = getKindMeta(locale);
-  const layerMeta = getLayerMeta(locale);
+  const layerMeta = getLayerMeta(locale, colors);
 
   const fitView = () => {
     const cy = cyRef.current;
@@ -143,7 +273,7 @@ export function Graph({
         data: {
           id: n.id,
           label,
-          accent: nodeColor(n),
+          accent: nodeColor(n, colorsRef.current),
           w: width,
         },
         position: positions.get(n.id),
@@ -176,115 +306,7 @@ export function Graph({
       wheelSensitivity: 0.22,
       minZoom: 0.25,
       maxZoom: 2.6,
-      style: [
-        {
-          selector: "node",
-          style: {
-            shape: "round-rectangle",
-            width: "data(w)",
-            height: 30,
-            "background-color": "#14161b",
-            "border-width": 1.3,
-            "border-color": "data(accent)",
-            label: "data(label)",
-            color: "#eceef2",
-            "font-family": '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
-            "font-size": 11,
-            "text-valign": "center",
-            "text-halign": "center",
-            "overlay-opacity": 0,
-          } as never,
-        },
-        {
-          selector: "node.tier-header",
-          style: {
-            width: 260,
-            height: 20,
-            "background-opacity": 0,
-            "border-width": 0,
-            color: "#6d7586",
-            "font-family": 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-            "font-size": 10,
-            "font-weight": 600,
-            "letter-spacing": "0.09em",
-          } as never,
-        },
-        {
-          selector: "node.route",
-          style: { "background-color": "#111c1b", "border-width": 1.6 },
-        },
-        {
-          selector: "node.missing",
-          style: { "background-color": "#221315", "border-style": "dashed", "border-width": 1.8, color: "#fca5a5" },
-        },
-        {
-          selector: "node.file",
-          style: { "background-color": "#101216", "border-style": "dotted", color: "#9ba1ae" },
-        },
-        {
-          selector: "edge",
-          style: {
-            width: 1.25,
-            "line-color": "#2c323e",
-            "target-arrow-color": "#3d4556",
-            "target-arrow-shape": "vee",
-            "arrow-scale": 0.75,
-            "curve-style": "bezier",
-            opacity: 0.85,
-          },
-        },
-        {
-          selector: "edge.requests",
-          style: { "line-color": "#2fb39f", "target-arrow-color": "#2fb39f", width: 1.8 },
-        },
-        {
-          selector: "edge.field_use",
-          style: { "line-color": "#5299e5", "target-arrow-color": "#5299e5", "line-style": "dotted", width: 1.4 },
-        },
-        {
-          selector: "edge.reads_env",
-          style: { "line-color": "#9a7b38", "target-arrow-color": "#9a7b38" },
-        },
-        {
-          selector: "edge.conf-low",
-          style: { "line-style": "dashed", "line-color": "#9f3a38", "target-arrow-color": "#9f3a38" },
-        },
-        {
-          selector: "edge.clone",
-          style: {
-            "line-color": "#e5534b",
-            "line-style": "dashed",
-            width: 1.9,
-            "target-arrow-shape": "none",
-            "curve-style": "unbundled-bezier",
-            "control-point-distances": [42],
-            label: "data(label)",
-            "font-size": 10,
-            color: "#f28b82",
-            "text-background-color": "#09090b",
-            "text-background-opacity": 0.92,
-            "text-background-padding": "3px",
-          } as never,
-        },
-        { selector: ".faded", style: { opacity: 0.16 } },
-        { selector: "node.tier-header.faded", style: { opacity: 0.45 } },
-        {
-          selector: "node.target",
-          style: { "background-color": "#202532", "border-width": 2.4, "border-color": "#f4f5f8", color: "#ffffff" },
-        },
-        {
-          selector: "node.hit",
-          style: { "background-color": "#241b14", "border-width": 2, "border-color": "#e5954b", color: "#fde8d7" },
-        },
-        {
-          selector: "node.twin",
-          style: { "background-color": "#261416", "border-width": 2.2, "border-color": "#e5534b", color: "#fecdd3" },
-        },
-        {
-          selector: "edge.hit",
-          style: { "line-color": "#e5954b", "target-arrow-color": "#e5954b", width: 2.2, opacity: 1 },
-        },
-      ],
+      style: graphStyle(colorsRef.current),
       layout:
         layoutMode === "blueprint"
           ? { name: "preset", fit: true, padding: 54 }
@@ -312,8 +334,26 @@ export function Graph({
     });
 
     cyRef.current = cy;
-    return () => cy.destroy();
+    return () => {
+      cyRef.current = null;
+      cy.destroy();
+    };
   }, [data, locale, visibleKinds, visibleLayers, showClones, layoutMode]);
+
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy) return;
+    const byId = new Map(data.nodes.map((n) => [n.id, n]));
+    cy.batch(() => {
+      cy.nodes().forEach((el) => {
+        const n = byId.get(el.id());
+        if (n) el.data("accent", nodeColor(n, colors));
+      });
+    });
+    (cy.style() as unknown as { fromJson: (json: unknown) => { update: () => void } })
+      .fromJson(graphStyle(colors))
+      .update();
+  }, [colors, data]);
 
   useEffect(() => {
     const cy = cyRef.current;
@@ -356,6 +396,7 @@ export function Graph({
   }, [selected, impact]);
 
   const filterOrder = ["func", "route", "table", "column", "env", "file"] as const;
+  const customizeLabel = (name: string) => `${str.colorsCustomize}: ${name}`;
 
   return (
     <div className="canvas-wrap">
@@ -381,19 +422,38 @@ export function Graph({
 
       <div className="canvas-bottombar">
         <div className="canvas-legend">
-          {Object.entries(layerMeta).map(([key, m]) => (
-            <span key={key} className="leg-item">
-              <i className="leg-swatch" style={{ background: m.color }} />
-              {m.short}
-            </span>
+          {(Object.keys(layerMeta) as (keyof typeof layerMeta)[]).map((key) => (
+            <button
+              key={key}
+              type="button"
+              data-color-trigger="1"
+              className="leg-item leg-btn"
+              onClick={() => onCustomizeColor(key)}
+              title={customizeLabel(layerMeta[key].short)}
+            >
+              <i className="leg-swatch" style={{ background: layerMeta[key].color }} />
+              {layerMeta[key].short}
+            </button>
           ))}
           <span className="leg-sep" />
-          <span className="leg-item">
-            <i className="leg-line http" /> {str.httpEdge}
-          </span>
-          <span className="leg-item">
-            <i className="leg-line twin" /> {str.twinEdge}
-          </span>
+          <button
+            type="button"
+            data-color-trigger="1"
+            className="leg-item leg-btn"
+            onClick={() => onCustomizeColor("route")}
+            title={customizeLabel(str.catRoute)}
+          >
+            <i className="leg-line http" style={{ borderTopColor: colors.route }} /> {str.httpEdge}
+          </button>
+          <button
+            type="button"
+            data-color-trigger="1"
+            className="leg-item leg-btn"
+            onClick={() => onCustomizeColor("twin")}
+            title={customizeLabel(str.catTwin)}
+          >
+            <i className="leg-line twin" style={{ borderTopColor: colors.twin }} /> {str.twinEdge}
+          </button>
         </div>
 
         <div className="canvas-controls">

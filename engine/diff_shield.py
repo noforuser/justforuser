@@ -50,6 +50,14 @@ def parse_unified_diff(diff_text: str) -> dict[str, list[tuple[int, int]]]:
     return dict(changes)
 
 
+# A windowed (no-console) executable has no usable stdin, and each git call would
+# otherwise flash a console window on Windows.
+_GIT_PROC_KWARGS = {
+    "stdin": subprocess.DEVNULL,
+    "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+}
+
+
 def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
     """Collect unified diff against `base` safely (rejects flag injection, uses --relative)."""
     ref = validate_git_ref(base)
@@ -63,6 +71,7 @@ def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
             errors="replace",
             timeout=15,
             check=False,
+            **_GIT_PROC_KWARGS,
         )
     except OSError:
         return ""
@@ -80,6 +89,7 @@ def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
                 text=True,
                 timeout=10,
                 check=False,
+                **_GIT_PROC_KWARGS,
             )
             if cnt.returncode == 0 and cnt.stdout.strip() == "1":
                 show = subprocess.run(
@@ -91,6 +101,7 @@ def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
                     errors="replace",
                     timeout=15,
                     check=False,
+                    **_GIT_PROC_KWARGS,
                 )
                 return show.stdout if show.returncode == 0 else ""
         except OSError:

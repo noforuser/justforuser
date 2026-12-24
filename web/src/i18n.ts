@@ -13,12 +13,74 @@ export function resolveLocale(pref: LangPref): Locale {
   return detectSystemLocale();
 }
 
-export const LAYER_COLORS: Record<string, string> = {
-  config: "#d4a74a",
-  database: "#53b365",
-  backend: "#d4845a",
+export type CategoryColorKey = "frontend" | "route" | "backend" | "database" | "config" | "twin";
+export type CategoryColors = Record<CategoryColorKey, string>;
+
+export const CATEGORY_COLOR_KEYS: readonly CategoryColorKey[] = [
+  "frontend",
+  "route",
+  "backend",
+  "database",
+  "config",
+  "twin",
+];
+
+export const DEFAULT_CATEGORY_COLORS: CategoryColors = {
   frontend: "#5299e5",
+  route: "#2fb39f",
+  backend: "#d4845a",
+  database: "#53b365",
+  config: "#d4a74a",
+  twin: "#e5534b",
 };
+
+const COLOR_STORAGE_KEY = "jfu_category_colors";
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+/** Keep only valid #rrggbb values; anything else falls back to the default. */
+function sanitizeColors(raw: unknown): CategoryColors {
+  const out: CategoryColors = { ...DEFAULT_CATEGORY_COLORS };
+  if (!raw || typeof raw !== "object") return out;
+  for (const key of CATEGORY_COLOR_KEYS) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (typeof value === "string" && HEX_COLOR.test(value)) out[key] = value.toLowerCase();
+  }
+  return out;
+}
+
+export function loadCategoryColors(): CategoryColors {
+  try {
+    return sanitizeColors(JSON.parse(localStorage.getItem(COLOR_STORAGE_KEY) ?? "null"));
+  } catch {
+    return { ...DEFAULT_CATEGORY_COLORS };
+  }
+}
+
+export function saveCategoryColors(c: CategoryColors): void {
+  try {
+    localStorage.setItem(COLOR_STORAGE_KEY, JSON.stringify(sanitizeColors(c)));
+  } catch {
+    // storage unavailable: colors still apply for this session
+  }
+}
+
+export function applyCategoryCssVars(c: CategoryColors): void {
+  const safe = sanitizeColors(c);
+  for (const key of CATEGORY_COLOR_KEYS) {
+    document.documentElement.style.setProperty(`--cat-${key}`, safe[key]);
+  }
+}
+
+/** Blend two #rrggbb colors; `weight` is the share of `a`. */
+export function mixHex(a: string, b: string, weight: number): string {
+  const channel = (hex: string, i: number) => parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16);
+  const mixed = [0, 1, 2].map((i) =>
+    Math.round(channel(a, i) * weight + channel(b, i) * (1 - weight))
+      .toString(16)
+      .padStart(2, "0"),
+  );
+  return `#${mixed.join("")}`;
+}
 
 const STRINGS = {
   tr: {
@@ -109,6 +171,36 @@ const STRINGS = {
     colFix: "Nasıl Düzeltilir?",
     hotspotsHeading: "Merkezi Bağımlılık Darboğazları (Hotspots)",
     hotspotsSub: "En fazla üst bileşenin bağımlı olduğu düğümler. Bu noktalardaki değişiklikler geniş kapsamlı test gerektirir.",
+    // Category colors
+    colorsTitle: "Kategori Renkleri",
+    colorsHint: "Harita, lejant, kenar çubuğu ve denetçide anında uygulanır.",
+    colorsReset: "Sıfırla",
+    colorsResetAll: "Varsayılanlara Sıfırla",
+    colorsCustomize: "Rengi özelleştir",
+    catFrontend: "Frontend",
+    catRoute: "API / HTTP",
+    catBackend: "Backend",
+    catDatabase: "Veritabanı",
+    catConfig: "Ortam (.env)",
+    catTwin: "Kod İkizleri",
+    // About & License
+    aboutTitle: "Hakkında & Lisans",
+    aboutClose: "Kapat",
+    aboutDesktopEdition: "Masaüstü Sürümü",
+    aboutWebEdition: "Web Sürümü",
+    aboutTabLicense: "Yazılım Lisansı (MIT)",
+    aboutTabNotices: "Açık Kaynak Bildirimleri",
+    aboutLoading: "Yükleniyor…",
+    aboutNoticesOffline: "Üçüncü taraf listesi canlı sunucuda görüntülenir; ayrıca THIRD_PARTY_NOTICES.txt dosyasında yer alır.",
+    aboutColName: "Bileşen",
+    aboutColLicense: "Lisans",
+    aboutColRole: "Görevi",
+    browseFolder: "Klasör Seç…",
+    browseFolderError: "Klasör seçme penceresi açılamadı.",
+    welcomeTitle: "justforuser'a hoş geldiniz",
+    welcomeBody: "Bu yazılım MIT Lisansı ile sunulur ve “olduğu gibi”, garanti verilmeden sağlanır.",
+    welcomeView: "Lisansı Görüntüle",
+    welcomeAccept: "Kabul Et ve Devam Et",
     // Auth & Security
     authWelcomeCreate: "İlk Yönetici Hesabını Oluştur",
     authWelcomeLogin: "Hesabınıza Giriş Yapın",
@@ -237,6 +329,36 @@ const STRINGS = {
     colFix: "How to Fix",
     hotspotsHeading: "Central Dependency Bottlenecks (Hotspots)",
     hotspotsSub: "Nodes with the largest blast radius. Changes here warrant thorough regression testing.",
+    // Category colors
+    colorsTitle: "Category Colors",
+    colorsHint: "Applies instantly to the map, legend, sidebar, and inspector.",
+    colorsReset: "Reset",
+    colorsResetAll: "Reset All to Defaults",
+    colorsCustomize: "Customize color",
+    catFrontend: "Frontend",
+    catRoute: "API / HTTP",
+    catBackend: "Backend",
+    catDatabase: "Database",
+    catConfig: "Config (.env)",
+    catTwin: "Code Twins",
+    // About & License
+    aboutTitle: "About & License",
+    aboutClose: "Close",
+    aboutDesktopEdition: "Desktop Edition",
+    aboutWebEdition: "Web Edition",
+    aboutTabLicense: "Software License (MIT)",
+    aboutTabNotices: "Open-Source Notices",
+    aboutLoading: "Loading…",
+    aboutNoticesOffline: "The third-party list is shown on a live server and is also included in THIRD_PARTY_NOTICES.txt.",
+    aboutColName: "Component",
+    aboutColLicense: "License",
+    aboutColRole: "Role",
+    browseFolder: "Browse Folder…",
+    browseFolderError: "Could not open the folder picker.",
+    welcomeTitle: "Welcome to justforuser",
+    welcomeBody: "This software is released under the MIT License and is provided “as is”, without warranty.",
+    welcomeView: "View License",
+    welcomeAccept: "Accept & Continue",
     // Auth & Security
     authWelcomeCreate: "Create Initial Administrator Account",
     authWelcomeLogin: "Sign In to justforuser",
@@ -285,31 +407,31 @@ export function t(locale: Locale) {
   return STRINGS[locale];
 }
 
-export function getLayerMeta(locale: Locale) {
+export function getLayerMeta(locale: Locale, colors: CategoryColors = DEFAULT_CATEGORY_COLORS) {
   if (locale === "tr") {
     return {
       config: {
         label: "Ortam & Yapılandırma",
         short: "Ortam (.env)",
-        color: LAYER_COLORS.config,
+        color: colors.config,
         desc: ".env ve Docker Compose üzerinde tanımlanan bağlantı adresleri, anahtarlar ve sabit oranlar.",
       },
       database: {
         label: "Veritabanı Şeması",
         short: "Veritabanı",
-        color: LAYER_COLORS.database,
+        color: colors.database,
         desc: "SQL şemasındaki tablolar ve sütunlar. Buradaki bir isim veya tip değişikliği üst katmanlara yayılır.",
       },
       backend: {
         label: "Sunucu & API Katmanı",
         short: "Backend",
-        color: LAYER_COLORS.backend,
+        color: colors.backend,
         desc: "İş kuralları, veritabanı sorguları ve dışarıya açılan HTTP API uç noktaları (endpoint).",
       },
       frontend: {
         label: "İstemci Arayüzü",
         short: "Frontend",
-        color: LAYER_COLORS.frontend,
+        color: colors.frontend,
         desc: "Tarayıcıda çalışan bileşenler, API istemci fonksiyonları ve kullanıcı etkileşim mantığı.",
       },
     };
@@ -318,25 +440,25 @@ export function getLayerMeta(locale: Locale) {
     config: {
       label: "Environment & Config",
       short: "Config (.env)",
-      color: LAYER_COLORS.config,
+      color: colors.config,
       desc: "Connection URLs, secrets, and runtime constants defined across .env and Docker Compose files.",
     },
     database: {
       label: "Database Schema",
       short: "Database",
-      color: LAYER_COLORS.database,
+      color: colors.database,
       desc: "SQL tables and columns. Renaming or altering columns ripples upward into queries and UI fields.",
     },
     backend: {
       label: "Backend & API Layer",
       short: "Backend",
-      color: LAYER_COLORS.backend,
+      color: colors.backend,
       desc: "Server business rules, SQL queries, and exposed HTTP API routes.",
     },
     frontend: {
       label: "Frontend Client",
       short: "Frontend",
-      color: LAYER_COLORS.frontend,
+      color: colors.frontend,
       desc: "Browser UI components, API client wrappers, and interactive state logic.",
     },
   };

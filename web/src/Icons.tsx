@@ -115,6 +115,24 @@ export function IconCode(p: P) {
   );
 }
 
+export function IconPalette(p: P) {
+  return (
+    <svg {...base} {...p}>
+      <path d="M8 1.8a6.2 6.2 0 1 0 0 12.4c.9 0 1.3-.6 1.3-1.2 0-.8-.6-1-.6-1.7 0-.6.5-1.1 1.2-1.1h1.6c1.5 0 2.7-1 2.7-2.7 0-3.2-2.8-5.7-6.2-5.7Z" />
+      <path d="M5 8h.01M6.2 5.2h.01M9.2 4.7h.01M11.4 6.6h.01" />
+    </svg>
+  );
+}
+
+export function IconInfo(p: P) {
+  return (
+    <svg {...base} {...p}>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M8 7.2v4M8 4.8h.01" />
+    </svg>
+  );
+}
+
 export function IconFit(p: P) {
   return (
     <svg {...base} {...p}>

@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { AboutModal, WelcomeBanner } from "./AboutModal";
 import { AuthGate, SecurityView } from "./AuthViews";
+import { ColorPanel } from "./ColorPanel";
 import { Graph } from "./Graph";
 import { DiffShieldPanel, WhatIfSandboxPanel } from "./RefactorView";
 import {
+  applyCategoryCssVars,
+  type CategoryColorKey,
+  type CategoryColors,
   describeNode,
   explainClone,
   explainEdge,
@@ -11,8 +16,9 @@ import {
   getLayerMeta,
   getRiskMeta,
   getSeverityLabel,
-  LAYER_COLORS,
+  loadCategoryColors,
   resolveLocale,
+  saveCategoryColors,
   t,
 } from "./i18n";
 import {
@@ -22,8 +28,10 @@ import {
   IconCode,
   IconFolder,
   IconGlobe,
+  IconInfo,
   IconLock,
   IconMap,
+  IconPalette,
   IconRefresh,
   IconSearch,
   IconTwins,
@@ -49,6 +57,16 @@ const LAYERS = ["config", "database", "backend", "frontend"] as const;
 
 function sevOrder(s: string) {
   return s === "high" ? 0 : s === "medium" ? 1 : 2;
+}
+
+const LICENSE_SEEN_KEY = "jfu_desktop_license_seen_v04";
+
+function readLicenseSeen(): boolean {
+  try {
+    return localStorage.getItem(LICENSE_SEEN_KEY) === "1";
+  } catch {
+    return false;
+  }
 }
 
 function readStoredLangPref(): LangPref {
@@ -98,9 +116,37 @@ export default function App() {
   const [projectErr, setProjectErr] = useState<string | null>(null);
   const [snippetCache, setSnippetCache] = useState<Record<string, Snippet>>(window.__JFU_DATA__?.snippets ?? {});
 
+  const [categoryColors, setCategoryColors] = useState<CategoryColors>(loadCategoryColors);
+  const colors = categoryColors;
+  const [colorPanel, setColorPanel] = useState<{ focus: CategoryColorKey | null } | null>(null);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [licenseSeen, setLicenseSeen] = useState(readLicenseSeen);
+  const isDesktop = Boolean(authStatus?.desktop_mode);
+
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
+
+  useEffect(() => {
+    applyCategoryCssVars(categoryColors);
+    saveCategoryColors(categoryColors);
+  }, [categoryColors]);
+
+  const closeColorPanel = useCallback(() => setColorPanel(null), []);
+  const closeAbout = useCallback(() => setAboutOpen(false), []);
+  const openColorPanel = (focus: CategoryColorKey | null) => {
+    setProjectMenu(false);
+    setColorPanel({ focus });
+  };
+
+  const acceptLicense = () => {
+    setLicenseSeen(true);
+    try {
+      localStorage.setItem(LICENSE_SEEN_KEY, "1");
+    } catch {
+      // ignore
+    }
+  };
 
   const changeLangPref = async (next: LangPref) => {
     setLangPref(next);
@@ -229,6 +275,18 @@ export default function App() {
     }
   };
 
+  const browseFolder = async () => {
+    setProjectErr(null);
+    try {
+      const r = await fetch("/api/desktop/pick-folder", { method: "POST" });
+      const body = await r.json().catch(() => ({ detail: r.statusText }));
+      if (!r.ok) throw new Error(body.detail ?? t(locale).browseFolderError);
+      if (body.path) await switchProject(body.path);
+    } catch (e) {
+      setProjectErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const ensureSnippet = useCallback(
     async (nodeId: string) => {
       if (snippetCache[nodeId] || !isLive) return;
@@ -274,7 +332,16 @@ export default function App() {
 
   const str = t(locale);
   const kindMeta = getKindMeta(locale);
-  const layerMeta = getLayerMeta(locale);
+  const layerMeta = getLayerMeta(locale, colors);
+
+  const overlays = (
+    <>
+      {aboutOpen && <AboutModal locale={locale} isLive={isLive} isDesktop={isDesktop} onClose={closeAbout} />}
+      {isDesktop && !licenseSeen && !aboutOpen && (
+        <WelcomeBanner locale={locale} onView={() => setAboutOpen(true)} onAccept={acceptLicense} />
+      )}
+    </>
+  );
 
   if (error) {
     return (
@@ -289,13 +356,17 @@ export default function App() {
 
   if (isLive && authStatus && authStatus.auth_required && !authStatus.user) {
     return (
-      <AuthGate
-        status={authStatus}
-        locale={locale}
-        langPref={langPref}
-        onChangeLang={changeLangPref}
-        onAuthenticated={handleAuthenticated}
-      />
+      <>
+        <AuthGate
+          status={authStatus}
+          locale={locale}
+          langPref={langPref}
+          onChangeLang={changeLangPref}
+          onAuthenticated={handleAuthenticated}
+          onOpenAbout={() => setAboutOpen(true)}
+        />
+        {overlays}
+      </>
     );
   }
 
@@ -345,7 +416,11 @@ export default function App() {
           <div className="project-Readout">
             <button
               className="project-trigger"
-              onClick={() => isLive && setProjectMenu((v) => !v)}
+              onClick={() => {
+                if (!isLive) return;
+                setColorPanel(null);
+                setProjectMenu((v) => !v);
+              }}
               title={data.root}
             >
               <IconFolder />
@@ -371,6 +446,12 @@ export default function App() {
                 </div>
 
                 <div className="pop-title">{str.switchFolderTitle}</div>
+                {isDesktop && !authStatus?.public_demo && (
+                  <button className="btn-primary browse-btn" onClick={browseFolder} disabled={loading}>
+                    <IconFolder />
+                    <span>{str.browseFolder}</span>
+                  </button>
+                )}
                 {data.presets && data.presets.length > 0 && (
                   <div className="preset-list">
                     {data.presets.map((p) => (
@@ -450,9 +531,39 @@ export default function App() {
           {isLive && (
             <button className="btn-ghost" onClick={() => loadAnalysis(true)} disabled={loading}>
               <IconRefresh />
-              <span>{loading ? str.scanning : str.rescan}</span>
+              <span className="btn-label">{loading ? str.scanning : str.rescan}</span>
             </button>
           )}
+          <div className="color-anchor">
+            <button
+              className="btn-ghost"
+              onClick={() => (colorPanel ? closeColorPanel() : openColorPanel(null))}
+              title={str.colorsTitle}
+              aria-label={str.colorsTitle}
+              aria-expanded={colorPanel !== null}
+            >
+              <IconPalette />
+              <span className="btn-label">{str.colorsTitle}</span>
+            </button>
+            {colorPanel && (
+              <ColorPanel
+                locale={locale}
+                colors={colors}
+                focusKey={colorPanel.focus}
+                onChange={setCategoryColors}
+                onClose={closeColorPanel}
+              />
+            )}
+          </div>
+          <button
+            className="btn-ghost"
+            onClick={() => setAboutOpen(true)}
+            title={str.aboutTitle}
+            aria-label={str.aboutTitle}
+          >
+            <IconInfo />
+            <span className="about-badge mono">0.4.0 · MIT</span>
+          </button>
         </div>
       </header>
 
@@ -477,7 +588,7 @@ export default function App() {
                         setQuery("");
                       }}
                     >
-                      <LayerDot layer={n.layer} kind={n.kind} />
+                      <LayerDot colors={colors} layer={n.layer} kind={n.kind} />
                       <span className="hit-label">{n.label}</span>
                       <span className="hit-kind">{kindMeta[n.kind]?.badge ?? n.kind}</span>
                     </li>
@@ -518,7 +629,25 @@ export default function App() {
                           onClick={() => setOpenGroups((g) => ({ ...g, [layerKey]: !open }))}
                         >
                           <IconChevron open={open} />
-                          <i className="swatch" style={{ background: meta.color }} />
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            data-color-trigger="1"
+                            className="swatch swatch-btn"
+                            style={{ background: meta.color }}
+                            title={`${str.colorsCustomize}: ${meta.short}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openColorPanel(layerKey);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openColorPanel(layerKey);
+                              }
+                            }}
+                          />
                           <span>{meta.short}</span>
                           <span className="tree-count">{items.length}</span>
                         </button>
@@ -599,12 +728,12 @@ export default function App() {
                           </div>
                           <div className="twin-pair-names">
                             <div>
-                              <LayerDot layer={na?.layer ?? null} kind={na?.kind} />
+                              <LayerDot colors={colors} layer={na?.layer ?? null} kind={na?.kind} />
                               <b>{na?.label}</b>
                               <span className="mono muted"> {na?.file}</span>
                             </div>
                             <div>
-                              <LayerDot layer={nb?.layer ?? null} kind={nb?.kind} />
+                              <LayerDot colors={colors} layer={nb?.layer ?? null} kind={nb?.kind} />
                               <b>{nb?.label}</b>
                               <span className="mono muted"> {nb?.file}</span>
                             </div>
@@ -629,7 +758,7 @@ export default function App() {
                         onClick={() => selectNode(h.id)}
                       >
                         <div className="hs-top">
-                          <LayerDot layer={h.layer} kind={h.kind} />
+                          <LayerDot colors={colors} layer={h.layer} kind={h.kind} />
                           <span className="hs-name">{h.label}</span>
                           <span className="hs-num">
                             {h.dependents} {str.dependentsSuffix}
@@ -652,6 +781,8 @@ export default function App() {
             visibleKinds={kinds}
             visibleLayers={layers}
             showClones={showClones}
+            colors={colors}
+            onCustomizeColor={openColorPanel}
             selected={selected}
             impact={impact}
             onSelect={(id) => selectNode(id)}
@@ -662,6 +793,7 @@ export default function App() {
           <aside className="sidebar-right">
             {selected && impact && node(selected) ? (
               <InspectorPanel
+                colors={colors}
                 locale={locale}
                 target={node(selected)!}
                 impact={impact}
@@ -675,10 +807,12 @@ export default function App() {
               />
             ) : (
               <OverviewGuide
+                colors={colors}
                 locale={locale}
                 data={data}
                 onSelect={(id) => selectNode(id)}
                 onSwitchView={setView}
+                onCustomizeColor={openColorPanel}
               />
             )}
           </aside>
@@ -688,6 +822,7 @@ export default function App() {
       {/* ======================== VIEW 2: SIMULATOR ======================== */}
       {view === "simulator" && (
         <SimulatorView
+          colors={colors}
           locale={locale}
           isLive={isLive}
           data={data}
@@ -704,6 +839,7 @@ export default function App() {
       {/* ======================== VIEW 3: TWINS STUDIO ======================== */}
       {view === "twins" && (
         <TwinsStudioView
+          colors={colors}
           locale={locale}
           data={data}
           node={node}
@@ -717,6 +853,7 @@ export default function App() {
       {/* ======================== VIEW 4: AUDIT REPORT ======================== */}
       {view === "audit" && (
         <AuditReportView
+          colors={colors}
           locale={locale}
           data={data}
           node={node}
@@ -735,6 +872,7 @@ export default function App() {
           onLogout={handleLogout}
         />
       )}
+      {overlays}
     </div>
   );
 }
@@ -743,24 +881,28 @@ export default function App() {
    SUBCOMPONENTS
    ============================================================================ */
 
-function LayerDot({ layer, kind }: { layer: string | null; kind?: string }) {
-  const color = kind === "route" ? "#2fb39f" : LAYER_COLORS[layer ?? ""] ?? "#8a919e";
+function LayerDot({ layer, kind, colors }: { layer: string | null; kind?: string; colors: CategoryColors }) {
+  const color = kind === "route" ? colors.route : (colors as Record<string, string>)[layer ?? ""] ?? "#8a919e";
   return <i className="swatch" style={{ background: color }} />;
 }
 
 function OverviewGuide({
+  colors,
   locale,
   data,
   onSelect,
   onSwitchView,
+  onCustomizeColor,
 }: {
+  colors: CategoryColors;
   locale: Locale;
   data: AnalysisData;
   onSelect: (id: string) => void;
   onSwitchView: (v: MainView) => void;
+  onCustomizeColor: (k: CategoryColorKey) => void;
 }) {
   const s = t(locale);
-  const layerMeta = getLayerMeta(locale);
+  const layerMeta = getLayerMeta(locale, colors);
   const sampleColumn = data.nodes.find((n) => n.kind === "column");
   const sampleCloneFn = data.clones[0]?.a;
   const sampleEnv = data.nodes.find((n) => n.kind === "env" && n.dependents > 0);
@@ -808,7 +950,14 @@ function OverviewGuide({
             return (
               <div key={k} className="layer-explain-row">
                 <div className="le-head">
-                  <i className="swatch" style={{ background: m.color }} />
+                  <button
+                    type="button"
+                    data-color-trigger="1"
+                    className="swatch swatch-btn"
+                    style={{ background: m.color }}
+                    title={`${s.colorsCustomize}: ${m.short}`}
+                    onClick={() => onCustomizeColor(k as CategoryColorKey)}
+                  />
                   <b>{m.label}</b>
                   <span className="muted">
                     {count} {s.itemsSuffix}
@@ -831,6 +980,7 @@ function OverviewGuide({
 }
 
 function InspectorPanel({
+  colors,
   locale,
   target,
   impact,
@@ -842,6 +992,7 @@ function InspectorPanel({
   onOpenTwin,
   onClear,
 }: {
+  colors: CategoryColors;
   locale: Locale;
   target: GNode;
   impact: ImpactResult;
@@ -855,7 +1006,7 @@ function InspectorPanel({
 }) {
   const s = t(locale);
   const kindMeta = getKindMeta(locale);
-  const layerMeta = getLayerMeta(locale);
+  const layerMeta = getLayerMeta(locale, colors);
   const riskMeta = getRiskMeta(locale, impact.risk);
 
   const grouped = new Map<string, typeof impact.affected>();
@@ -870,7 +1021,7 @@ function InspectorPanel({
       <div className="insp-head">
         <div className="insp-toprow">
           <span className="kind-pill">
-            <LayerDot layer={target.layer} kind={target.kind} />
+            <LayerDot colors={colors} layer={target.layer} kind={target.kind} />
             {kindMeta[target.kind]?.singular ?? target.kind}
           </span>
           <button className="close-btn" onClick={onClear}>
@@ -935,7 +1086,7 @@ function InspectorPanel({
                 return (
                   <div key={tw.twin} className="tc-item">
                     <div className="tc-row" onClick={() => onSelect(tw.twin)}>
-                      <LayerDot layer={tn?.layer ?? null} kind={tn?.kind} />
+                      <LayerDot colors={colors} layer={tn?.layer ?? null} kind={tn?.kind} />
                       <b>{tn?.label}</b>
                       <span className="mono muted">
                         {tn?.file}:{tn?.line}
@@ -1010,6 +1161,7 @@ function InspectorPanel({
 /* ======================== VIEW 2: SIMULATOR ======================== */
 
 function SimulatorView({
+  colors,
   locale,
   isLive,
   data,
@@ -1021,6 +1173,7 @@ function SimulatorView({
   onOpenInMap,
   onOpenTwin,
 }: {
+  colors: CategoryColors;
   locale: Locale;
   isLive: boolean;
   data: AnalysisData;
@@ -1035,7 +1188,7 @@ function SimulatorView({
   const [subMode, setSubMode] = useState<"waves" | "whatif" | "diff">("waves");
   const s = t(locale);
   const kindMeta = getKindMeta(locale);
-  const layerMeta = getLayerMeta(locale);
+  const layerMeta = getLayerMeta(locale, colors);
 
   const candidates = useMemo(() => {
     return data.nodes
@@ -1075,7 +1228,7 @@ function SimulatorView({
 
       {subMode === "whatif" ? (
         <div className="audit-scroll" style={{ height: "calc(100vh - 94px)" }}>
-          <WhatIfSandboxPanel locale={locale} data={data} onOpenInMap={onOpenInMap} />
+          <WhatIfSandboxPanel colors={colors} locale={locale} data={data} onOpenInMap={onOpenInMap} />
         </div>
       ) : subMode === "diff" ? (
         <div className="audit-scroll" style={{ height: "calc(100vh - 94px)" }}>
@@ -1111,7 +1264,7 @@ function SimulatorView({
               className={activeId === n.id ? "tree-row selected" : "tree-row"}
               onClick={() => onSelect(n.id)}
             >
-              <LayerDot layer={n.layer} kind={n.kind} />
+              <LayerDot colors={colors} layer={n.layer} kind={n.kind} />
               <span className="kind-code">{kindMeta[n.kind]?.badge}</span>
               <span className="row-name">{n.label}</span>
               <span className="dep-pill">{n.dependents}</span>
@@ -1146,7 +1299,7 @@ function SimulatorView({
                     return (
                       <div key={tw.twin} className="sim-twin-box">
                         <div>
-                          <LayerDot layer={tn?.layer ?? null} kind={tn?.kind} />
+                          <LayerDot colors={colors} layer={tn?.layer ?? null} kind={tn?.kind} />
                           <b>{tn?.label}</b>
                           <div className="mono muted">
                             {tn?.file}:{tn?.line}
@@ -1180,7 +1333,7 @@ function SimulatorView({
                       return (
                         <div key={a.id} className="wave-card" onClick={() => onSelect(a.id)}>
                           <div className="wc-layer">
-                            <LayerDot layer={an?.layer ?? null} kind={an?.kind} />
+                            <LayerDot colors={colors} layer={an?.layer ?? null} kind={an?.kind} />
                             <span>{lm?.short ?? an?.kind}</span>
                           </div>
                           <div className="wc-title">{an?.label}</div>
@@ -1211,6 +1364,7 @@ function SimulatorView({
 /* ======================== VIEW 3: TWINS STUDIO ======================== */
 
 function TwinsStudioView({
+  colors,
   locale,
   data,
   node,
@@ -1219,6 +1373,7 @@ function TwinsStudioView({
   snippets,
   onOpenInMap,
 }: {
+  colors: CategoryColors;
   locale: Locale;
   data: AnalysisData;
   node: (id: string) => GNode | undefined;
@@ -1249,7 +1404,7 @@ function TwinsStudioView({
       <div className="diff-pane">
         <div className="diff-pane-head">
           <div>
-            <LayerDot layer={n?.layer ?? null} kind={n?.kind} />
+            <LayerDot colors={colors} layer={n?.layer ?? null} kind={n?.kind} />
             <b>{n?.label}</b>
             <span className="mono muted">
               {" "}
@@ -1338,12 +1493,14 @@ function TwinsStudioView({
 /* ======================== VIEW 4: AUDIT REPORT ======================== */
 
 function AuditReportView({
+  colors,
   locale,
   data,
   node,
   onSelectInMap,
   onOpenTwins,
 }: {
+  colors: CategoryColors;
   locale: Locale;
   data: AnalysisData;
   node: (id: string) => GNode | undefined;
@@ -1351,7 +1508,7 @@ function AuditReportView({
   onOpenTwins: () => void;
 }) {
   const s = t(locale);
-  const layerMeta = getLayerMeta(locale);
+  const layerMeta = getLayerMeta(locale, colors);
   const sortedWarnings = [...data.warnings].sort((a, b) => sevOrder(a.severity) - sevOrder(b.severity));
 
   return (
@@ -1424,7 +1581,7 @@ function AuditReportView({
               return (
                 <div key={h.id} className="at-row" onClick={() => onSelectInMap(h.id)}>
                   <div className="at-main">
-                    <LayerDot layer={h.layer} kind={h.kind} />
+                    <LayerDot colors={colors} layer={h.layer} kind={h.kind} />
                     <b>{h.label}</b>
                     <span className="mono muted">{n?.file ? `${n.file}:${n.line}` : ""}</span>
                   </div>

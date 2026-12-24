@@ -642,3 +642,37 @@ def test_sonnet_review_regressions(tmp_path: Path):
     dres = analyze_diff(analyze(repo), raw_diff)
     assert "ödeme.py" in dres["changed_files"]
     assert any(n["id"] == "func:ödeme.py::hesapla" for n in dres["touched_nodes"])
+
+
+def test_about_license_and_desktop_endpoints(tmp_path: Path):
+    from desktop.launcher import main as desktop_main
+
+    # 1. Web server mode: /api/about exposes MIT license & third-party notices; folder picker is disabled (403)
+    web_app = create_app(DEMO, db_path=tmp_path / "web_about.db", require_auth=False, desktop_mode=False)
+    wc = TestClient(web_app)
+    ab = wc.get("/api/about")
+    assert ab.status_code == 200
+    body = ab.json()
+    assert body["version"] == "0.4.0"
+    assert body["license"] == "MIT"
+    assert "MIT License" in body["license_text"]
+    assert "noforuser" in body["copyright"]
+    assert len(body["third_party_notices"]) >= 10
+    assert wc.post("/api/desktop/pick-folder").status_code == 403
+
+    # 2. Desktop mode: exposes desktop_mode=True, invokes native picker callback, and blocks cross-origin CSRF
+    desk_app = create_app(DEMO, db_path=tmp_path / "desk_about.db", require_auth=False, desktop_mode=True)
+    desk_app.state.pick_folder = lambda: str(ROOT)
+    dc = TestClient(desk_app)
+    assert dc.get("/api/auth/status").json()["desktop_mode"] is True
+    assert dc.get("/api/about").json()["edition"] == "Desktop Application"
+
+    cross = dc.post("/api/desktop/pick-folder", headers={"Origin": "https://evil.example"})
+    assert cross.status_code == 403
+
+    picked = dc.post("/api/desktop/pick-folder")
+    assert picked.status_code == 200
+    assert Path(picked.json()["path"]).resolve() == ROOT.resolve()
+
+    # 3. Desktop launcher headless smoke check
+    assert desktop_main(["--headless-smoke", "--project", str(DEMO)]) == 0

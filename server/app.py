@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import sys
 import threading
 import urllib.parse
 from pathlib import Path
@@ -25,10 +26,62 @@ from server.github_scanner import fetch_github_repo
 from server.security import SESSION_TTL_SECONDS, AuthUser, SecurityStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# PyInstaller unpacks bundled data under sys._MEIPASS; in dev this is the repo root.
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", REPO_ROOT)).resolve()
+IS_FROZEN = bool(getattr(sys, "frozen", False))
 load_dotenv(REPO_ROOT / ".env", override=False)
-WEB_DIST = REPO_ROOT / "web" / "dist"
+WEB_DIST = BUNDLE_ROOT / "web" / "dist"
+DEMO_SHOP = BUNDLE_ROOT / "examples" / "demo-shop"
 COOKIE_NAME = "jfu_session"
 OAUTH_STATE_COOKIE = "jfu_oauth_state"
+
+APP_VERSION = "0.4.0"
+COPYRIGHT = "Copyright (c) 2026 noforuser (justforuser contributors)"
+THIRD_PARTY_NOTICES = [
+    {"name": name, "license": license_id, "role": role}
+    for name, license_id, role in (
+        ("Python", "PSF-2.0", "Language runtime"),
+        ("FastAPI", "MIT", "HTTP API framework"),
+        ("Starlette", "BSD-3-Clause", "ASGI toolkit"),
+        ("Uvicorn", "BSD-3-Clause", "Embedded ASGI server"),
+        ("Pydantic / pydantic-core", "MIT", "Request validation"),
+        ("HTTPX / HTTPCore", "BSD-3-Clause", "HTTP client"),
+        ("AnyIO", "MIT", "Async compatibility layer"),
+        ("h11", "MIT", "HTTP/1.1 protocol"),
+        ("certifi", "MPL-2.0", "CA certificate bundle"),
+        ("idna", "BSD-3-Clause", "Internationalized domain names"),
+        ("python-dotenv", "BSD-3-Clause", ".env loading"),
+        ("Click", "BSD-3-Clause", "Command line interface"),
+        ("Rich", "MIT", "Terminal output"),
+        ("tree-sitter", "MIT", "Source parsing"),
+        ("tree-sitter JavaScript, TypeScript, Java, Go grammars", "MIT", "Language grammars"),
+        ("pywebview", "BSD-3-Clause", "Native desktop window"),
+        ("Python.NET / clr-loader", "MIT", "Windows interop for pywebview"),
+        ("Microsoft Edge WebView2 SDK", "BSD-3-Clause", "Embedded browser loader"),
+        ("PyInstaller bootloader", "GPL-2.0 with bootloader exception", "Executable packaging"),
+        ("React / React DOM / Scheduler", "MIT", "User interface"),
+        ("Cytoscape.js", "MIT", "Graph rendering"),
+        ("cytoscape-fcose / cose-base / layout-base", "MIT", "Graph layout"),
+    )
+]
+
+
+def _read_license() -> str:
+    for base in (BUNDLE_ROOT, REPO_ROOT):
+        try:
+            return (base / "LICENSE").read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
+
+
+def _read_notices() -> str:
+    for base in (BUNDLE_ROOT, REPO_ROOT):
+        try:
+            return (base / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
 
 
 class ProjectSwitch(BaseModel):
@@ -98,8 +151,11 @@ def create_app(
     db_path: Path | None = None,
     require_auth: bool = True,
     public_demo: bool | None = None,
+    desktop_mode: bool = False,
 ) -> FastAPI:
     initial_root = Path(project).resolve()
+    is_desktop = desktop_mode or os.getenv("JFU_DESKTOP", "") == "1"
+    dialog_lock = threading.Lock()
     is_public_demo = (
         public_demo
         if public_demo is not None
@@ -109,7 +165,7 @@ def create_app(
     allowed_demo_roots = {
         initial_root,
         REPO_ROOT.resolve(),
-        (REPO_ROOT / "examples" / "demo-shop").resolve(),
+        DEMO_SHOP.resolve(),
     }
     store = SecurityStore(db_path=db_path)
     analysis_cache = AnalysisCache(max_entries=16)
@@ -118,7 +174,7 @@ def create_app(
     analysis_cache.get(initial_root)
     lock = threading.Lock()
 
-    app = FastAPI(title="justforuser", version="0.4.0")
+    app = FastAPI(title="justforuser", version=APP_VERSION)
     app.state.security = store
     app.state.analysis_cache = analysis_cache
     app.add_middleware(
@@ -185,7 +241,40 @@ def create_app(
             "oauth": _oauth_configured(),
             "public_demo": is_public_demo,
             "demo_login_enabled": demo_login_enabled,
+            "desktop_mode": is_desktop,
         }
+
+    # ================================================================ ABOUT & DESKTOP
+
+    @app.get("/api/about")
+    def about() -> dict:
+        return {
+            "name": "justforuser",
+            "version": APP_VERSION,
+            "edition": "Desktop Application" if is_desktop else "Web Server",
+            "copyright": COPYRIGHT,
+            "license": "MIT",
+            "license_text": _read_license(),
+            "third_party_notices": THIRD_PARTY_NOTICES,
+            "third_party_full_text": _read_notices(),
+        }
+
+    @app.post("/api/desktop/pick-folder")
+    def pick_folder(req: Request, _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        picker = getattr(app.state, "pick_folder", None)
+        if not is_desktop or not callable(picker):
+            raise HTTPException(403, "Native folder picker is only available in the desktop application")
+        # A bodyless POST needs no CORS preflight, so reject other web origins explicitly.
+        origin = req.headers.get("origin")
+        if origin and urllib.parse.urlsplit(origin).netloc != req.headers.get("host"):
+            raise HTTPException(403, "Cross-origin request rejected")
+        if not dialog_lock.acquire(blocking=False):
+            raise HTTPException(409, "A folder dialog is already open")
+        try:
+            chosen = picker()
+        finally:
+            dialog_lock.release()
+        return {"path": str(chosen) if chosen else None}
 
     @app.post("/api/auth/demo-login")
     def auth_demo_login(req: Request, resp: Response) -> dict:
@@ -438,10 +527,10 @@ def create_app(
     def get_analysis(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
         data = current(req).to_dict(with_snippets=True)
         presets = []
-        demo = REPO_ROOT / "examples" / "demo-shop"
-        if demo.is_dir():
-            presets.append({"label": "demo-shop", "path": str(demo)})
-        presets.append({"label": "justforuser", "path": str(REPO_ROOT)})
+        if DEMO_SHOP.is_dir():
+            presets.append({"label": "demo-shop", "path": str(DEMO_SHOP)})
+        if not IS_FROZEN:
+            presets.append({"label": "justforuser", "path": str(REPO_ROOT)})
         data["presets"] = presets
         return data
 
