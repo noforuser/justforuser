@@ -2,7 +2,7 @@
   "name": "justforuser-vscode",
   "displayName": "%ext.displayName%",
   "description": "%ext.description%",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "publisher": "justforuser",
   "engines": {
     "vscode": "^1.96.0"

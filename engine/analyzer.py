@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import models as M
+from .baseline import BASELINE_FILENAME, is_suppressed_by_baseline, load_baseline_index
 from .clones import FuncSig, detect_clones
 from .models import Clone, Graph, Node, Warning
 from .parsers.base import FileFacts, Usage
@@ -18,7 +19,8 @@ from .parsers.prisma_parser import parse_prisma
 from .parsers.python_parser import parse_python
 from .util import (
     GO_EXT, JAVA_EXT, JS_EXT, PRISMA_EXT, PY_EXT, SQL_EXT, TS_EXT, discover_files,
-    is_compose_file, is_env_file, normalize_path, parse_schema, paths_match, read_text, rel, sql_tables, sql_words,
+    is_compose_file, is_env_file, join_url_paths, load_tsconfig_paths, normalize_field_key,
+    normalize_path, parse_schema, paths_match, read_text, rel, sql_tables, sql_words,
 )
 
 JS_RESOLVE_EXT = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"]
@@ -40,6 +42,15 @@ class Analysis:
         self.root = root
         self.graph = Graph()
         self.facts: dict[str, FileFacts] = {}
+        self.coverage: dict[str, int] = {
+            "discovered_files": 0,
+            "parsed_files": 0,
+            "skipped_files": 0,
+            "syntax_error_files": 0,
+            "resolved_calls": 0,
+            "unresolved_calls": 0,
+            "suppressed_clones": 0,
+        }
         self._rev: dict[str, list[M.Edge]] | None = None
         self._dependents_cache: dict[str, int] = {}
 
@@ -168,7 +179,7 @@ class Analysis:
         for w in self.graph.warnings:
             sev[w.severity] += 1
         return {"nodes": dict(kinds), "edges": len(self.graph.edges), "clones": dict(clones),
-                "warnings": dict(sev)}
+                "warnings": dict(sev), "coverage": dict(self.coverage)}
 
     def snippet(self, node_id: str, context: int = 0) -> dict[str, Any] | None:
         n = self.graph.nodes.get(node_id)
@@ -188,6 +199,7 @@ class Analysis:
         d = self.graph.to_dict()
         d["root"] = str(self.root)
         d["stats"] = self.stats()
+        d["coverage"] = dict(self.coverage)
         d["hotspots"] = self.hotspots()
         for node in d["nodes"]:
             node["dependents"] = self.dependents_count(node["id"])
@@ -208,7 +220,12 @@ def _risk_label(n_affected: int, n_twins: int, n_layers: int) -> str:
 
 # ==================================================================== build
 
-def analyze(root: str | Path) -> Analysis:
+def analyze(
+    root: str | Path,
+    *,
+    apply_baseline: bool = True,
+    baseline_path: Path | None = None,
+) -> Analysis:
     root = Path(root).resolve()
     a = Analysis(root)
     g = a.graph
@@ -216,19 +233,24 @@ def analyze(root: str | Path) -> Analysis:
     compose_files: list[tuple[str, str]] = []
     schema_files: list[tuple[str, str]] = []
     prisma_files: list[tuple[str, str]] = []
+    tsconfig_rules = load_tsconfig_paths(root)
 
     # ---------- 1. parse
-    for p in discover_files(root):
+    discovered = discover_files(root)
+    a.coverage["discovered_files"] = len(discovered)
+    for p in discovered:
         rp = rel(root, p)
         ext = p.suffix.lower()
         try:
             text = read_text(p)
         except OSError:
+            a.coverage["skipped_files"] += 1
             continue
         if ext in PY_EXT:
             a.facts[rp] = parse_python(rp, text)
         elif ext in JS_EXT | TS_EXT:
             if rp.endswith(".d.ts") or ".min." in p.name:
+                a.coverage["skipped_files"] += 1
                 continue
             a.facts[rp] = parse_js(rp, text)
         elif ext in JAVA_EXT:
@@ -244,6 +266,11 @@ def analyze(root: str | Path) -> Analysis:
         elif is_compose_file(p.name):
             compose_files.append((rp, text))
 
+    a.coverage["parsed_files"] = (
+        len(a.facts) + len(schema_files) + len(prisma_files) + len(env_files) + len(compose_files)
+    )
+    a.coverage["syntax_error_files"] = sum(1 for f in a.facts.values() if f.has_syntax_error)
+
     # ---------- 2. file & function nodes
     for rp, f in a.facts.items():
         layer = "backend" if (f.lang in ("python", "java", "go") or f.is_server) else "frontend"
@@ -257,6 +284,7 @@ def analyze(root: str | Path) -> Analysis:
     py_modules = _python_module_index(a.facts)
     symbols: dict[str, dict[str, str]] = {rp: {} for rp in a.facts}        # local name -> func id
     module_alias: dict[str, dict[str, str]] = {rp: {} for rp in a.facts}   # alias -> file path
+    imported_bindings: dict[str, dict[str, tuple[str, str]]] = {rp: {} for rp in a.facts}  # local alias -> (target_file, exported_name)
     funcs_by_file = {rp: {fn.qualname: fn for fn in f.functions} for rp, f in a.facts.items()}
 
     for rp, f in a.facts.items():
@@ -273,10 +301,12 @@ def analyze(root: str | Path) -> Analysis:
                         g.add_edge(file_id(rp), file_id(sub), M.IMPORTS)
                     else:
                         resolved_all_as_submodules = False
-                        if target and name in funcs_by_file.get(target, {}):
-                            fid = func_id(target, name)
-                            symbols[rp][alias] = fid
-                            g.add_edge(file_id(rp), fid, M.USES)
+                        if target:
+                            imported_bindings[rp][alias] = (target, name)
+                            if name in funcs_by_file.get(target, {}):
+                                fid = func_id(target, name)
+                                symbols[rp][alias] = fid
+                                g.add_edge(file_id(rp), fid, M.USES)
                 if target and not (imp.spec == "" and resolved_all_as_submodules):
                     g.add_edge(file_id(rp), file_id(target), M.IMPORTS)
             elif f.lang == "java":
@@ -286,25 +316,34 @@ def analyze(root: str | Path) -> Analysis:
                     g.add_edge(file_id(rp), file_id(jmatch), M.IMPORTS)
                     short = imp.spec.split(".")[-1]
                     module_alias[rp][short] = jmatch
+                    imported_bindings[rp][short] = (jmatch, short)
             elif f.lang == "go":
                 pkg_tail = "/" + imp.spec.split("/")[-1] + "/"
                 for k, kf in a.facts.items():
                     if kf.lang == "go" and k != rp and ("/" + k).find(pkg_tail) >= 0:
                         g.add_edge(file_id(rp), file_id(k), M.IMPORTS)
             else:
-                target = _resolve_js(rp, imp.spec, a.facts)
+                target = _resolve_js(rp, imp.spec, a.facts, tsconfig_rules)
                 if not target:
                     continue
                 g.add_edge(file_id(rp), file_id(target), M.IMPORTS)
                 if imp.module_alias:
                     module_alias[rp][imp.module_alias] = target
+                    def_exp = a.facts[target].exports_default_router
+                    if def_exp:
+                        imported_bindings[rp][imp.module_alias] = (target, def_exp)
                 tfuncs = funcs_by_file.get(target, {})
                 for name, alias in imp.names:
-                    if name in tfuncs:
-                        symbols[rp][alias] = func_id(target, name)
-                        g.add_edge(file_id(rp), func_id(target, name), M.USES)
-                    elif name == "default":
+                    if name == "default":
                         module_alias[rp][alias] = target
+                        def_exp = a.facts[target].exports_default_router
+                        if def_exp:
+                            imported_bindings[rp][alias] = (target, def_exp)
+                    else:
+                        imported_bindings[rp][alias] = (target, name)
+                        if name in tfuncs:
+                            symbols[rp][alias] = func_id(target, name)
+                            g.add_edge(file_id(rp), func_id(target, name), M.USES)
 
     # ---------- 4. call graph
     def scopes(rp: str, f: FileFacts):
@@ -336,25 +375,32 @@ def analyze(root: str | Path) -> Analysis:
                         tid = func_id(rp, call)
                 if tid and tid != sid:
                     g.add_edge(sid, tid, M.CALLS)
+                    a.coverage["resolved_calls"] += 1
+                elif tid is None:
+                    a.coverage["unresolved_calls"] += 1
 
-    # ---------- 5. routes
+    # ---------- 5. routes (with cross-file APIRouter / Blueprint / Express Router prefixes)
+    router_prefixes = _compute_router_prefixes(a.facts, imported_bindings, module_alias)
     routes: list[tuple[str, str, str]] = []  # (route id, method, normalized path)
     for rp, f in a.facts.items():
         for r in f.routes:
-            norm = normalize_path(r.path)
-            if not norm:
-                continue
-            rid = f"route:{r.method} {norm}"
-            g.add_node(Node(rid, M.ROUTE, f"{r.method} {norm}", file=rp, line=r.line, lang=f.lang,
-                            layer="backend", meta={"raw_path": r.path, "method": r.method}))
-            routes.append((rid, r.method, norm))
-            handler = None
-            if r.handler:
-                if r.handler in funcs_by_file[rp]:
-                    handler = func_id(rp, r.handler)
-                elif r.handler in symbols[rp]:
-                    handler = symbols[rp][r.handler]
-            g.add_edge(rid, handler or file_id(rp), M.HANDLED_BY)
+            eff_prefixes = router_prefixes.get((rp, r.router or ""), [f.routers.get(r.router or "", "")])
+            for pref in eff_prefixes:
+                combined_path = join_url_paths(pref, r.path) if pref else r.path
+                norm = normalize_path(combined_path)
+                if not norm:
+                    continue
+                rid = f"route:{r.method} {norm}"
+                g.add_node(Node(rid, M.ROUTE, f"{r.method} {norm}", file=rp, line=r.line, lang=f.lang,
+                                layer="backend", meta={"raw_path": combined_path, "method": r.method}))
+                routes.append((rid, r.method, norm))
+                handler = None
+                if r.handler:
+                    if r.handler in funcs_by_file[rp]:
+                        handler = func_id(rp, r.handler)
+                    elif r.handler in symbols[rp]:
+                        handler = symbols[rp][r.handler]
+                g.add_edge(rid, handler or file_id(rp), M.HANDLED_BY)
 
     # ---------- 6. http calls -> routes
     request_links: list[tuple[str, str, str]] = []  # (scope id, route id, file)
@@ -455,8 +501,28 @@ def analyze(root: str | Path) -> Analysis:
         if f.orm_models:
             _register_schema(rp, f.lang, f.orm_models, add_file_node=False)
     has_schema = bool(columns_of)
+
+    # Build per-file ORM class -> table lookup (local + explicitly imported + unambiguous global)
+    global_orm_counts: dict[str, list[str]] = defaultdict(list)
+    for rp, f in a.facts.items():
+        for cls_name, tbl in f.orm_class_tables.items():
+            global_orm_counts[cls_name].append(tbl)
+    unique_global_orm = {
+        cls_name: tbls[0] for cls_name, tbls in global_orm_counts.items() if len(set(tbls)) == 1
+    }
+
+    orm_in_file: dict[str, dict[str, str]] = {}
+    for rp, f in a.facts.items():
+        local_map = dict(f.orm_class_tables)
+        for local_alias, (target_file, exported_name) in imported_bindings[rp].items():
+            tf_orm = a.facts[target_file].orm_class_tables if target_file in a.facts else {}
+            if exported_name in tf_orm:
+                local_map[local_alias] = tf_orm[exported_name]
+        orm_in_file[rp] = local_map
+
     scope_tables: dict[str, set[str]] = defaultdict(set)
     for rp, f in a.facts.items():
+        file_orm = orm_in_file[rp]
         for sid, _q, usage in scopes(rp, f):
             for sql, line in usage.sql:
                 tables = set(sql_tables(sql))
@@ -478,8 +544,23 @@ def analyze(root: str | Path) -> Analysis:
                 g.add_node(Node(tid, M.TABLE, t, layer="database"))
                 g.add_edge(sid, tid, M.QUERIES)
                 scope_tables[sid].add(t)
+            for cls_ref in usage.orm_refs:
+                t = file_orm.get(cls_ref) or unique_global_orm.get(cls_ref)
+                if t:
+                    tid = f"table:{t}"
+                    g.add_node(Node(tid, M.TABLE, t, layer="database"))
+                    g.add_edge(sid, tid, M.QUERIES)
+                    scope_tables[sid].add(t)
+            for cls_ref, col_attr in usage.orm_col_refs:
+                t = file_orm.get(cls_ref) or unique_global_orm.get(cls_ref)
+                if t and col_attr in columns_of.get(t, ()):
+                    tid = f"table:{t}"
+                    g.add_node(Node(tid, M.TABLE, t, layer="database"))
+                    g.add_edge(sid, tid, M.QUERIES)
+                    g.add_edge(sid, f"column:{t}.{col_attr}", M.USES_COLUMN)
+                    scope_tables[sid].add(t)
 
-    # ---------- 9. field-level cross-stack: frontend property access <-> DB columns behind the endpoint
+    # ---------- 9. field-level cross-stack: frontend property access <-> DB columns (exact + snake_case/camelCase)
     out_edges: dict[str, list[M.Edge]] = defaultdict(list)
     for e in g.edges:
         out_edges[e.source].append(e)
@@ -500,9 +581,11 @@ def analyze(root: str | Path) -> Analysis:
         return tables
 
     scope_usage: dict[str, Usage] = {}
+    scope_norm_props: dict[str, set[str]] = {}
     for rp, f in a.facts.items():
         for sid, _q, usage in scopes(rp, f):
             scope_usage[sid] = usage
+            scope_norm_props[sid] = {normalize_field_key(p) for p in usage.props if len(p) >= 3}
     callers: dict[str, set[str]] = defaultdict(set)
     for e in g.edges:
         if e.kind in (M.CALLS, M.USES):
@@ -519,16 +602,38 @@ def analyze(root: str | Path) -> Analysis:
             consumers |= frontier
         for t in backend_tables(rid):
             for col in columns_of.get(t, ()):
+                norm_col = normalize_field_key(col)
                 for cid in consumers:
                     u = scope_usage.get(cid)
-                    if u is not None and col in u.props:
+                    if u is None:
+                        continue
+                    if col in u.props:
+                        g.add_edge(cid, f"column:{t}.{col}", M.FIELD_USE,
+                                   "low" if col in GENERIC_FIELDS else "medium")
+                    elif len(norm_col) >= 4 and norm_col in scope_norm_props.get(cid, ()):
                         g.add_edge(cid, f"column:{t}.{col}", M.FIELD_USE,
                                    "low" if col in GENERIC_FIELDS else "medium")
 
-    # ---------- 10. structural clones
-    sigs = [FuncSig(func_id(rp, fn.qualname), f.lang, fn.tokens) for rp, f in a.facts.items() for fn in f.functions]
-    for x, y, kind, sim in detect_clones(sigs):
-        g.clones.append(Clone(x, y, kind, sim))
+    # ---------- 10. structural clones (`jfu:ignore` + `.jfu-baseline.json` aware)
+    ignored_func_ids = {
+        func_id(rp, fn.qualname)
+        for rp, f in a.facts.items()
+        for fn in f.functions
+        if fn.ignore_clones
+    }
+    all_sigs = [FuncSig(func_id(rp, fn.qualname), f.lang, fn.tokens) for rp, f in a.facts.items() for fn in f.functions]
+    bpath = baseline_path or (root / BASELINE_FILENAME)
+    baseline_idx = load_baseline_index(bpath) if apply_baseline else {}
+
+    for x, y, kind, sim in detect_clones(all_sigs):
+        cand = Clone(x, y, kind, sim)
+        if x in ignored_func_ids or y in ignored_func_ids:
+            a.coverage["suppressed_clones"] += 1
+            continue
+        if apply_baseline and is_suppressed_by_baseline(cand, g, baseline_idx):
+            a.coverage["suppressed_clones"] += 1
+            continue
+        g.clones.append(cand)
 
     # ---------- 11. circular imports
     for cycle in _cycles(g):
@@ -574,15 +679,120 @@ def _resolve_py(importer: str, spec: str, level: int, idx: dict[str, list[str]])
     return sorted(same or cands, key=len)[0]
 
 
-def _resolve_js(importer: str, spec: str, facts: dict[str, FileFacts]) -> str | None:
+def _compute_router_prefixes(
+    facts: dict[str, FileFacts],
+    imported_bindings: dict[str, dict[str, tuple[str, str]]],
+    module_alias: dict[str, dict[str, str]],
+) -> dict[tuple[str, str], list[str]]:
+    """Resolve effective prefixes for `(file, router_var)` across multi-file mounts & cycles."""
+    RouterKey = tuple[str, str]
+    declared: dict[RouterKey, str] = {}
+    for rp, f in facts.items():
+        for rvar, pref in f.routers.items():
+            declared[(rp, rvar)] = pref
+        for r in f.routes:
+            if r.router and (rp, r.router) not in declared:
+                declared[(rp, r.router)] = ""
+
+    def resolve_child_router(rp: str, child_expr: str) -> RouterKey | None:
+        if "." not in child_expr:
+            if (rp, child_expr) in declared:
+                return (rp, child_expr)
+            if child_expr in imported_bindings.get(rp, {}):
+                tf, exp_name = imported_bindings[rp][child_expr]
+                return (tf, exp_name)
+            if child_expr in module_alias.get(rp, {}):
+                tf = module_alias[rp][child_expr]
+                def_r = facts[tf].exports_default_router if tf in facts else None
+                if def_r:
+                    return (tf, def_r)
+                if tf in facts and len(facts[tf].routers) == 1:
+                    return (tf, next(iter(facts[tf].routers)))
+        else:
+            head, attr = child_expr.split(".", 1)
+            if head in module_alias.get(rp, {}):
+                tf = module_alias[rp][head]
+                return (tf, attr)
+        return None
+
+    mount_edges: dict[RouterKey, list[tuple[RouterKey, str, bool]]] = defaultdict(list)
+    has_incoming: set[RouterKey] = set()
+    for rp, f in facts.items():
+        for m in f.router_mounts:
+            pkey = (rp, m.parent)
+            declared.setdefault(pkey, "")
+            ckey = resolve_child_router(rp, m.child)
+            if ckey is not None:
+                declared.setdefault(ckey, "")
+                mount_edges[pkey].append((ckey, m.prefix, m.override))
+                has_incoming.add(ckey)
+
+    effective: dict[RouterKey, list[str]] = defaultdict(list)
+    roots = [rk for rk in declared if rk not in has_incoming]
+    if not roots and declared:
+        roots = list(declared.keys())
+
+    def walk(cur: RouterKey, acc_mount_prefix: str, incoming_override: bool, path_seen: frozenset[RouterKey]) -> None:
+        own = "" if incoming_override else declared.get(cur, "")
+        here = join_url_paths(acc_mount_prefix, own) if (acc_mount_prefix or own) else ""
+        if here not in effective[cur]:
+            effective[cur].append(here)
+        for child_key, m_pref, is_override in mount_edges.get(cur, ()):
+            if child_key in path_seen:
+                continue
+            next_acc = join_url_paths(here, m_pref) if (here or m_pref) else ""
+            walk(child_key, next_acc, is_override, path_seen | {child_key})
+
+    for rk in roots:
+        walk(rk, "", False, frozenset({rk}))
+
+    for rk, own in declared.items():
+        if rk not in effective:
+            effective[rk] = [own]
+    return dict(effective)
+
+
+def _resolve_js(
+    importer: str,
+    spec: str,
+    facts: dict[str, FileFacts],
+    tsconfig_rules: list[tuple[str, str, dict[str, list[str]]]] | None = None,
+) -> str | None:
+    bases: list[str] = []
     if spec.startswith("."):
-        base = posixpath.normpath(posixpath.join(posixpath.dirname(importer), spec))
-        bases = [base]
-    elif spec.startswith(("@/", "~/")):
-        rest = spec[2:]
-        top = importer.split("/")[0]
-        bases = [f"{top}/src/{rest}", f"src/{rest}", rest]
+        bases.append(posixpath.normpath(posixpath.join(posixpath.dirname(importer), spec)))
     else:
+        for scope_dir, base_dir, paths_map in tsconfig_rules or ():
+            if scope_dir and not (importer == scope_dir or importer.startswith(scope_dir + "/")):
+                continue
+            matched_alias = False
+            for pat, replacements in paths_map.items():
+                if "*" in pat:
+                    pre, post = pat.split("*", 1)
+                    if spec.startswith(pre) and spec.endswith(post) and len(spec) >= len(pre) + len(post):
+                        wildcard = spec[len(pre) : len(spec) - len(post) if post else len(spec)]
+                        for rep in replacements:
+                            mapped = rep.replace("*", wildcard)
+                            joined = posixpath.normpath(posixpath.join(base_dir, mapped)) if base_dir else posixpath.normpath(mapped)
+                            bases.append(joined.lstrip("./"))
+                        matched_alias = True
+                elif spec == pat:
+                    for rep in replacements:
+                        joined = posixpath.normpath(posixpath.join(base_dir, rep)) if base_dir else posixpath.normpath(rep)
+                        bases.append(joined.lstrip("./"))
+                    matched_alias = True
+            if not matched_alias and base_dir:
+                cand_base = posixpath.normpath(posixpath.join(base_dir, spec)).lstrip("./")
+                bases.append(cand_base)
+            if bases:
+                break
+
+        if not bases and spec.startswith(("@/", "~/")):
+            rest = spec[2:]
+            top = importer.split("/")[0]
+            bases = [f"{top}/src/{rest}", f"src/{rest}", rest]
+
+    if not bases:
         return None
     for b in bases:
         for ext in JS_RESOLVE_EXT:

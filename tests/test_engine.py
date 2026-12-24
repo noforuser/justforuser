@@ -333,3 +333,312 @@ def test_github_zip_slip_protection(tmp_path: Path):
 
     with pytest.raises(ValueError):
         extract_zip_safely(buf.getvalue(), tmp_path / "extracted")
+
+
+def test_session_isolation_analysis_cache_and_coverage(tmp_path: Path):
+    from engine.cache import AnalysisCache
+
+    app = create_app(DEMO, db_path=tmp_path / "iso.db", require_auth=True, public_demo=True)
+    client_a = TestClient(app)
+    client_b = TestClient(app)
+
+    assert client_a.post("/api/auth/demo-login").status_code == 200
+    assert client_b.post("/api/auth/demo-login").status_code == 200
+
+    # Client A switches project to ROOT; Client B must stay isolated on DEMO!
+    sw = client_a.post("/api/project", json={"path": str(ROOT)})
+    assert sw.status_code == 200
+    assert sum(sw.json()["nodes"].values()) > 40
+
+    ans_a = client_a.get("/api/analysis").json()
+    ans_b = client_b.get("/api/analysis").json()
+    assert Path(ans_a["root"]).resolve() == ROOT.resolve()
+    assert Path(ans_b["root"]).resolve() == DEMO.resolve()
+    assert ans_b["coverage"]["parsed_files"] >= 5
+
+    # AnalysisCache returns cached instance until file tree fingerprint changes
+    proj = tmp_path / "cached_proj"
+    proj.mkdir()
+    f = proj / "mod.py"
+    f.write_text("def alpha(x):\n    return x + 1\n", encoding="utf-8")
+    cache = AnalysisCache(max_entries=4)
+    a1 = cache.get(proj)
+    a2 = cache.get(proj)
+    assert a1 is a2
+    f.write_text("def alpha(x):\n    return x + 999\n", encoding="utf-8")
+    a3 = cache.get(proj)
+    assert a3 is not a1
+
+
+def test_whatif_preserves_shared_cross_file_imports(tmp_path: Path):
+    from engine.whatif import simulate_move
+
+    (tmp_path / "helper.py").write_text("def calc(v):\n    return v * 2\n", encoding="utf-8")
+    (tmp_path / "service.py").write_text(
+        "from helper import calc\n\n"
+        "def first(x):\n    return calc(x)\n\n"
+        "def second(y):\n    return calc(y)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "target.py").write_text("def existing():\n    return 0\n", encoding="utf-8")
+
+    a = analyze(tmp_path)
+    # Moving only `first` out of `service.py` must KEEP `service.py -> helper.py` because `second` still calls `calc`!
+    mv = simulate_move(a, "func:service.py::first", "target.py")
+    assert mv["coupling_delta"] == 1
+    assert mv["verdict"] == "caution"
+
+    # Moving into a brand-new module with zero net coupling regression and zero new cycles is neutral (not caution)
+    solo = tmp_path / "solo"
+    solo.mkdir()
+    (solo / "a.py").write_text("def f1():\n    return 1\n", encoding="utf-8")
+    (solo / "b.py").write_text("def f2():\n    return 2\n", encoding="utf-8")
+    mv_neutral = simulate_move(analyze(solo), "func:a.py::f1", "b.py")
+    assert mv_neutral["coupling_delta"] == 0
+    assert mv_neutral["cycles_delta"] == 0
+    assert mv_neutral["verdict"] == "neutral"
+
+
+def test_cross_file_routers_orm_queries_camelcase_and_tsconfig(tmp_path: Path):
+    # 1. FastAPI APIRouter + include_router (concat), Flask Blueprint + register_blueprint (override), SQLAlchemy ORM queries
+    be = tmp_path / "backend"
+    be.mkdir()
+    (be / "models.py").write_text(
+        "class User:\n"
+        "    __tablename__ = 'users'\n"
+        "    id = Column('Integer')\n"
+        "    full_name = Column('String')\n",
+        encoding="utf-8",
+    )
+    (be / "users_router.py").write_text(
+        "from fastapi import APIRouter\n"
+        "from sqlalchemy import select\n"
+        "from .models import User\n\n"
+        "router = APIRouter(prefix='/users')\n\n"
+        "@router.get('/{user_id}')\n"
+        "def read_user(user_id: int, db):\n"
+        "    stmt = select(User).where(User.full_name != '')\n"
+        "    return {'full_name': 'Ada'}\n",
+        encoding="utf-8",
+    )
+    (be / "legacy_bp.py").write_text(
+        "from flask import Blueprint\n"
+        "bp = Blueprint('legacy', __name__, url_prefix='/v1/legacy')\n\n"
+        "@bp.route('/ping', methods=['GET'])\n"
+        "def ping():\n"
+        "    return 'pong'\n",
+        encoding="utf-8",
+    )
+    (be / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from .users_router import router as users_router\n"
+        "from .legacy_bp import bp\n\n"
+        "app = FastAPI()\n"
+        "app.include_router(users_router, prefix='/api')\n"
+        "app.register_blueprint(bp, url_prefix='/v2/override')\n",
+        encoding="utf-8",
+    )
+
+    # 2. Express Router() + app.use('/api/orders', ordersRouter)
+    node_dir = tmp_path / "node_svc"
+    node_dir.mkdir()
+    (node_dir / "orders.ts").write_text(
+        "import express from 'express';\n"
+        "const router = express.Router();\n"
+        "router.post('/checkout', (req, res) => res.json({ ok: true }));\n"
+        "export default router;\n",
+        encoding="utf-8",
+    )
+    (node_dir / "server.ts").write_text(
+        "import express from 'express';\n"
+        "import ordersRouter from './orders';\n"
+        "const app = express();\n"
+        "app.use('/api/orders', ordersRouter);\n",
+        encoding="utf-8",
+    )
+
+    # 3. tsconfig.json with JSONC comments + "@api/*" glob inside strings + extends + camelCase field access
+    fe = tmp_path / "frontend"
+    (fe / "src" / "api").mkdir(parents=True)
+    (fe / "tsconfig.base.json").write_text(
+        "{\n"
+        "  // Base JSONC config with /* glob inside string */ test\n"
+        "  \"compilerOptions\": {\n"
+        "    \"paths\": {\n"
+        "      \"@api/*\": [\"./src/api/*\"],\n"
+        "    }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (fe / "tsconfig.json").write_text(
+        "{\n"
+        "  \"extends\": \"./tsconfig.base.json\",\n"
+        "  \"compilerOptions\": { \"strict\": true, }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (fe / "src" / "api" / "users.ts").write_text(
+        "export async function fetchProfile(id: number) {\n"
+        "  const res = await fetch(`/api/users/${id}`);\n"
+        "  return res.json();\n"
+        "}\n"
+        "export async function submitCheckout() {\n"
+        "  return fetch('/api/orders/checkout', { method: 'POST' });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (fe / "src" / "ProfileView.tsx").write_text(
+        "import { fetchProfile } from '@api/users';\n"
+        "export async function ProfileView() {\n"
+        "  const u = await fetchProfile(1);\n"
+        "  return u.fullName;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    a = analyze(tmp_path)
+    # FastAPI concatenated prefix (/api + /users + /{user_id})
+    assert "route:GET /api/users/{}" in a.graph.nodes
+    # Flask register_blueprint url_prefix OVERRODE /v1/legacy -> /v2/override/ping
+    assert "route:GET /v2/override/ping" in a.graph.nodes
+    assert "route:GET /v1/legacy/ping" not in a.graph.nodes
+    # Express mounted router (/api/orders + /checkout)
+    assert "route:POST /api/orders/checkout" in a.graph.nodes
+
+    # Full blast radius from SQLAlchemy `column:users.full_name` -> `read_user` -> `GET /api/users/{}` -> `@api/users::fetchProfile` -> `ProfileView` (via camelCase `u.fullName`!)
+    imp = a.impact("column:users.full_name")
+    aff = {item["id"] for item in imp["affected"]}
+    assert "func:backend/users_router.py::read_user" in aff
+    assert "route:GET /api/users/{}" in aff
+    assert "func:frontend/src/api/users.ts::fetchProfile" in aff
+    assert "func:frontend/src/ProfileView.tsx::ProfileView" in aff
+
+
+def test_jfu_ignore_clone_baseline_and_pr_shield_markdown(tmp_path: Path):
+    from engine.baseline import BASELINE_FILENAME, write_baseline
+    from engine.diff_shield import analyze_diff, format_diff_markdown
+
+    body = (
+        "    total = 0\n"
+        "    for item in items:\n"
+        "        if item > 10:\n"
+        "            total += item * 2\n"
+        "        else:\n"
+        "            total += item\n"
+        "    return total\n"
+    )
+    # Ignored above decorator -> must be suppressed
+    (tmp_path / "ignored.py").write_text(
+        "# jfu:ignore intentional legacy copy\n"
+        "@decorator\n"
+        "def ignored_fn(items):\n" + body,
+        encoding="utf-8",
+    )
+    # String literal mentioning "# jfu:ignore" -> must NOT suppress clone detection!
+    (tmp_path / "alpha.py").write_text(
+        "def alpha_fn(items):\n"
+        "    note = '# jfu:ignore inside string must not count'\n" + body,
+        encoding="utf-8",
+    )
+    (tmp_path / "beta.py").write_text(
+        "def beta_fn(vals):\n"
+        "    msg = 'normal'\n" + body.replace("items", "vals").replace("item", "v"),
+        encoding="utf-8",
+    )
+
+    a1 = analyze(tmp_path)
+    clone_SideIds = {c.a for c in a1.graph.clones} | {c.b for c in a1.graph.clones}
+    assert "func:ignored.py::ignored_fn" not in clone_SideIds
+    assert "func:alpha.py::alpha_fn" in clone_SideIds
+    assert "func:beta.py::beta_fn" in clone_SideIds
+
+    # Write baseline -> subsequent analyze() suppresses the baselined pair
+    bpath = write_baseline(a1.graph, tmp_path / BASELINE_FILENAME)
+    assert bpath.is_file()
+    a2 = analyze(tmp_path)
+    assert len(a2.graph.clones) == 0
+    assert a2.coverage["suppressed_clones"] >= 1
+    # apply_baseline=False ignores baseline
+    assert len(analyze(tmp_path, apply_baseline=False).graph.clones) == 1
+
+    # Markdown formatter includes sticky marker and escapes pipes / @mentions
+    diff_res = analyze_diff(
+        a1,
+        "--- a/alpha.py\n+++ b/alpha.py\n@@ -3,1 +3,1 @@\n+    for item in items:\n",
+    )
+    diff_res["unupdated_twins"].append(
+        {
+            "modified": "func:alpha.py::alpha_fn",
+            "modified_label": "alpha|fn",
+            "modified_file": "alpha.py",
+            "twin": "func:beta.py::beta_fn",
+            "twin_label": "@admin_fn",
+            "twin_file": "beta.py",
+            "twin_line": 1,
+            "kind": "near",
+            "similarity": 0.95,
+        }
+    )
+    md = format_diff_markdown(diff_res)
+    assert "<!-- justforuser-pr-shield -->" in md
+    assert "alpha\\|fn" in md
+    assert "@\u200badmin_fn" in md
+
+
+def test_sonnet_review_regressions(tmp_path: Path):
+    import subprocess
+    from engine.baseline import BASELINE_FILENAME
+    from engine.cache import AnalysisCache
+    from engine.diff_shield import analyze_diff, run_git_diff
+
+    # 1. Cache invalidation when .jfu-baseline.json or tsconfig.json changes + BOM + "./tsconfig.base" extends
+    proj = tmp_path / "cfg_cache"
+    (proj / "src" / "lib").mkdir(parents=True)
+    (proj / "src" / "lib" / "math.ts").write_text("export function addOne(n: number) { return n + 1; }\n", encoding="utf-8")
+    (proj / "src" / "app.ts").write_text(
+        "import { addOne } from '@lib/math';\nexport function run() { return addOne(5); }\n",
+        encoding="utf-8",
+    )
+
+    cache = AnalysisCache(max_entries=4)
+    before_cfg = cache.get(proj)
+    assert not any(e.kind == "calls" for e in before_cfg.graph.edges)
+
+    # Write BOM-prefixed tsconfig.base.json and tsconfig.json extending "./tsconfig.base" (without .json)
+    (proj / "tsconfig.base.json").write_bytes(
+        b"\xef\xbb\xbf" + b'{"compilerOptions": {"paths": {"@lib/*": ["./src/lib/*"]}}}'
+    )
+    (proj / "tsconfig.json").write_bytes(
+        b"\xef\xbb\xbf" + b'{"extends": "./tsconfig.base"}'
+    )
+    after_cfg = cache.get(proj)
+    assert after_cfg is not before_cfg
+    assert any(e.kind == "calls" for e in after_cfg.graph.edges)
+
+    # Malformed baseline JSON (`[]`) and bad token types must never crash analyze()
+    (proj / BASELINE_FILENAME).write_text("[]", encoding="utf-8")
+    after_bad_baseline = cache.get(proj)
+    assert after_bad_baseline is not after_cfg
+
+    (proj / BASELINE_FILENAME).write_text('{"clones": [{"a": "x", "b": "y", "tokens_a": "not_an_int"}]}', encoding="utf-8")
+    assert cache.get(proj) is not after_bad_baseline
+
+    # 2. Non-ASCII filename (ödeme.py) in git diff must not be octal-escaped away
+    repo = tmp_path / "unicode_git"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True, capture_output=True)
+
+    tr_file = repo / "ödeme.py"
+    tr_file.write_text("def hesapla(tutar):\n    return tutar * 1.2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    tr_file.write_text("def hesapla(tutar):\n    return tutar * 1.18\n", encoding="utf-8")
+    raw_diff = run_git_diff(repo, base="HEAD")
+    assert "ödeme.py" in raw_diff
+    dres = analyze_diff(analyze(repo), raw_diff)
+    assert "ödeme.py" in dres["changed_files"]
+    assert any(n["id"] == "func:ödeme.py::hesapla" for n in dres["touched_nodes"])

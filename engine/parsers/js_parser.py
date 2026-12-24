@@ -6,7 +6,7 @@ from functools import lru_cache
 from tree_sitter import Language, Node, Parser
 
 from ..util import looks_like_sql
-from .base import FileFacts, FuncFacts, ImportFacts, RouteFacts, Usage
+from .base import FileFacts, FuncFacts, ImportFacts, RouteFacts, RouterMountFacts, Usage
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 SERVER_MODULES = {"express", "koa", "fastify", "@nestjs/core", "@nestjs/common", "hono", "@hapi/hapi", "restify"}
@@ -186,12 +186,52 @@ def _object_prop(obj: Node, key: str) -> Node | None:
 
 # ------------------------------------------------------------ entry
 
+def _collect_tree_ignore_lines(root: Node, source: str) -> tuple[set[int], set[int]]:
+    ignore_lines: set[int] = set()
+    blank_or_comment: set[int] = set()
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if not line.strip():
+            blank_or_comment.add(idx)
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type == "comment":
+            txt = _text(n)
+            for lno in range(n.start_point[0] + 1, n.end_point[0] + 2):
+                blank_or_comment.add(lno)
+                if "jfu:ignore" in txt.lower():
+                    ignore_lines.add(lno)
+        else:
+            stack.extend(n.children)
+    return ignore_lines, blank_or_comment
+
+
+def _node_has_ignore(n: Node, ignore_lines: set[int], blank_or_comment: set[int]) -> bool:
+    if not ignore_lines:
+        return False
+    start_ln = _line(n)
+    if n.parent is not None and n.parent.type in ("lexical_declaration", "variable_declaration", "export_statement"):
+        start_ln = min(start_ln, _line(n.parent))
+        if n.parent.parent is not None and n.parent.parent.type == "export_statement":
+            start_ln = min(start_ln, _line(n.parent.parent))
+    if start_ln in ignore_lines:
+        return True
+    cur = start_ln - 1
+    while cur >= 1 and cur in blank_or_comment:
+        if cur in ignore_lines:
+            return True
+        cur -= 1
+    return False
+
+
 def parse_js(path: str, source: str) -> FileFacts:
     ext = path.rsplit(".", 1)[-1].lower()
     kind = "tsx" if ext == "tsx" else "ts" if ext in ("ts", "mts", "cts") else "js"
     lang = "typescript" if kind in ("ts", "tsx") else "javascript"
     facts = FileFacts(path=path, lang=lang)
     tree = _parser(kind).parse(source.encode("utf-8"))
+    facts.has_syntax_error = tree.root_node.has_error
+    ignore_lines, blank_or_comment = _collect_tree_ignore_lines(tree.root_node, source)
 
     inline_handlers: dict[tuple[int, int], str] = {}
 
@@ -237,14 +277,39 @@ def parse_js(path: str, source: str) -> FileFacts:
                 usage.sql.append((s, _line(n)))
         elif t == "import_statement":
             handle_import(n)
+        elif t == "export_statement":
+            raw_exp = _text(n).strip()
+            if raw_exp.startswith("export default "):
+                for c in n.named_children:
+                    if c.type == "identifier":
+                        facts.exports_default_router = _text(c)
+        elif t == "assignment_expression":
+            lhs = _dotted(n.child_by_field_name("left"))
+            rhs = n.child_by_field_name("right")
+            if lhs in ("module.exports", "exports.default") and rhs is not None and rhs.type == "identifier":
+                facts.exports_default_router = _text(rhs)
+        elif t == "variable_declarator":
+            vname = n.child_by_field_name("name")
+            vval = n.child_by_field_name("value")
+            if vname is not None and vname.type == "identifier" and vval is not None and vval.type == "call_expression":
+                callee = (_dotted(vval.child_by_field_name("function")) or "").split(".")[-1]
+                if callee in ("Router", "express", "Fastify", "Hono"):
+                    facts.routers[_text(vname)] = ""
+                    facts.is_server = True
         elif t == "shorthand_property_identifier_pattern" or t == "shorthand_property_identifier":
             usage.props.add(_text(n))
 
         for c in n.named_children:
             name, body = (func_name(c) if current is None else (None, None))
             if name and body is not None:
-                ff = FuncFacts(qualname=name, name=name.split(".")[-1], line=_line(c),
-                               end_line=c.end_point[0] + 1, tokens=structural_tokens(body))
+                ff = FuncFacts(
+                    qualname=name,
+                    name=name.split(".")[-1],
+                    line=_line(c),
+                    end_line=c.end_point[0] + 1,
+                    tokens=structural_tokens(body),
+                    ignore_clones=_node_has_ignore(c, ignore_lines, blank_or_comment),
+                )
                 facts.functions.append(ff)
                 scan(c, ff.usage, ff)
             else:
@@ -285,13 +350,33 @@ def parse_js(path: str, source: str) -> FileFacts:
                         method = m.upper()
                 usage.http.append((method, url, _line(n)))
             return
+        if len(parts) >= 2 and parts[-1] == "use" and args:
+            parent_var = parts[-2]
+            first_str = _str_value(args[0])
+            if first_str and first_str.startswith("/") and len(args) >= 2:
+                child_ref = _dotted(args[-1])
+                if child_ref:
+                    facts.router_mounts.append(RouterMountFacts(parent=parent_var, child=child_ref, prefix=first_str))
+                    facts.is_server = True
+                    return
+            elif len(args) == 1 and args[0].type in ("identifier", "member_expression"):
+                child_ref = _dotted(args[0])
+                if child_ref and (parent_var in facts.routers or parent_var.lower() in ("app", "router", "server", "api")):
+                    facts.router_mounts.append(RouterMountFacts(parent=parent_var, child=child_ref, prefix=""))
+                    return
         if len(parts) >= 2 and parts[-1] in HTTP_METHODS and args:
             url = _str_value(args[0])
             if url is None:
                 return
             has_handler = any(a.type in FUNC_VALUE_TYPES or a.type == "identifier" for a in args[1:])
-            base = parts[-2].lower()
-            if has_handler and base in ("app", "router", "server", "api", "route", "routes", "r") and url.startswith("/"):
+            raw_owner = parts[-2]
+            base = raw_owner.lower()
+            is_router_owner = (
+                raw_owner in facts.routers
+                or base in ("app", "router", "server", "api", "route", "routes", "r")
+                or base.endswith(("router", "routes", "app"))
+            )
+            if has_handler and is_router_owner and url.startswith("/"):
                 handler = None
                 last = args[-1]
                 if last.type == "identifier":
@@ -299,7 +384,7 @@ def parse_js(path: str, source: str) -> FileFacts:
                 elif last.type in FUNC_VALUE_TYPES:
                     handler = f"{parts[-1].upper()} {url}"
                     inline_handlers[_key(last)] = handler
-                facts.routes.append(RouteFacts(parts[-1].upper(), url, handler, _line(n)))
+                facts.routes.append(RouteFacts(parts[-1].upper(), url, handler, _line(n), router=raw_owner))
                 facts.is_server = True
             else:
                 usage.http.append((parts[-1].upper(), url, _line(n)))

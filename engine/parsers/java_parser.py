@@ -138,9 +138,45 @@ def _extract_annotations(decl: Node) -> list[tuple[str, str]]:
     return res
 
 
+def _collect_ignore_lines(root: Node, source: str) -> tuple[set[int], set[int]]:
+    ignore_lines: set[int] = set()
+    blank_or_comment: set[int] = set()
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if not line.strip():
+            blank_or_comment.add(idx)
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type in ("line_comment", "block_comment"):
+            txt = _text(n)
+            for lno in range(n.start_point[0] + 1, n.end_point[0] + 2):
+                blank_or_comment.add(lno)
+                if "jfu:ignore" in txt.lower():
+                    ignore_lines.add(lno)
+        else:
+            stack.extend(n.children)
+    return ignore_lines, blank_or_comment
+
+
+def _has_ignore(n: Node, ignore_lines: set[int], blank_or_comment: set[int]) -> bool:
+    if not ignore_lines:
+        return False
+    start_ln = _line(n)
+    if start_ln in ignore_lines:
+        return True
+    cur = start_ln - 1
+    while cur >= 1 and cur in blank_or_comment:
+        if cur in ignore_lines:
+            return True
+        cur -= 1
+    return False
+
+
 def parse_java(path: str, source: str) -> FileFacts:
     facts = FileFacts(path=path, lang="java", is_server=True)
     tree = _parser().parse(source.encode("utf-8"))
+    facts.has_syntax_error = tree.root_node.has_error
+    ignore_lines, blank_or_comment = _collect_ignore_lines(tree.root_node, source)
 
     def scan_usage(n: Node, usage: Usage) -> None:
         t = n.type
@@ -213,6 +249,7 @@ def parse_java(path: str, source: str) -> FileFacts:
                     line=_line(member),
                     end_line=member.end_point[0] + 1,
                     tokens=structural_tokens(mbody),
+                    ignore_clones=_has_ignore(member, ignore_lines, blank_or_comment),
                 )
                 if mbody is not None:
                     scan_usage(mbody, ff.usage)
@@ -231,6 +268,8 @@ def parse_java(path: str, source: str) -> FileFacts:
 
         if is_entity and table_name:
             facts.orm_models.append((table_name, _line(cls), entity_cols))
+            if cname:
+                facts.orm_class_tables[cname] = table_name
 
     for child in tree.root_node.named_children:
         if child.type == "import_declaration":

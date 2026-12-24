@@ -38,4 +38,4 @@ jobs:
       - name: Self-Scan & Diff Shield Check
         run: |
           jfu scan .
-          jfu diff . --base HEAD~1
+          jfu diff . --base HEAD~1 --fail-on-twins

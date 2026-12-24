@@ -55,7 +55,7 @@ def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
     ref = validate_git_ref(base)
     try:
         proc = subprocess.run(
-            ["git", "diff", "--relative", "--unified=0", ref, "--"],
+            ["git", "-c", "core.quotepath=false", "diff", "--relative", "--unified=0", ref, "--"],
             cwd=root,
             capture_output=True,
             text=True,
@@ -83,7 +83,7 @@ def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
             )
             if cnt.returncode == 0 and cnt.stdout.strip() == "1":
                 show = subprocess.run(
-                    ["git", "show", "--relative", "--format=", "--unified=0", "HEAD", "--"],
+                    ["git", "-c", "core.quotepath=false", "show", "--relative", "--format=", "--unified=0", "HEAD", "--"],
                     cwd=root,
                     capture_output=True,
                     text=True,
@@ -171,3 +171,77 @@ def analyze_diff(analysis: Analysis, diff_text: str) -> dict[str, Any]:
         "by_layer": dict(by_layer),
         "risk": risk,
     }
+
+
+PR_COMMENT_MARKER = "<!-- justforuser-pr-shield -->"
+MAX_MARKDOWN_CHARS = 58_000
+
+
+def _esc_md(val: object) -> str:
+    s = str(val or "").replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    # Prevent accidental GitHub @user / @team mentions in symbol or path names
+    return s.replace("@", "@\u200b")
+
+
+def format_diff_markdown(res: dict[str, Any], base: str = "HEAD~1") -> str:
+    risk = str(res.get("risk", "low")).upper()
+    twins = res.get("unupdated_twins") or []
+    affected = res.get("affected") or []
+    touched = res.get("touched_nodes") or []
+    changed_files = res.get("changed_files") or []
+
+    lines: list[str] = [
+        PR_COMMENT_MARKER,
+        f"## `justforuser` PR Blast Radius & Twin Shield (`{_esc_md(base)}`)",
+        "",
+        f"- **Risk:** `{risk}`",
+        f"- **Changed files:** `{len(changed_files)}` · **Touched symbols:** `{len(touched)}`",
+        f"- **Downstream affected nodes:** `{len(affected)}` · **Unupdated AST twins:** `{len(twins)}`",
+        "",
+    ]
+
+    if twins:
+        lines.extend(
+            [
+                "### Unupdated Structural Twins Detected",
+                "The following functions share the same normalized AST logic skeleton as code modified in this PR, "
+                "but were **not** updated:",
+                "",
+                "| Modified Symbol | Unupdated Twin | Location | Match |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for tw in twins[:40]:
+            pct = f"{round(float(tw.get('similarity', 0)) * 100)}%"
+            loc = f"{tw.get('twin_file') or ''}:{tw.get('twin_line') or '?'}"
+            lines.append(
+                f"| `{_esc_md(tw.get('modified_label'))}` (`{_esc_md(tw.get('modified_file'))}`) "
+                f"| `{_esc_md(tw.get('twin_label'))}` | `{_esc_md(loc)}` | **{pct}** `{_esc_md(tw.get('kind'))}` |"
+            )
+        lines.append("")
+
+    if affected:
+        lines.extend(
+            [
+                "### Cross-Stack Blast Radius",
+                "| Hop | Layer | Symbol / Endpoint | Location |",
+                "| :---: | :--- | :--- | :--- |",
+            ]
+        )
+        for item in affected[:45]:
+            loc = f"{item.get('file')}:{item.get('line')}" if item.get("file") and item.get("line") else (item.get("file") or "-")
+            lines.append(
+                f"| `{item.get('depth')}` | `{_esc_md(item.get('layer') or '-')}` "
+                f"| `{_esc_md(item.get('label'))}` | `{_esc_md(loc)}` |"
+            )
+        if len(affected) > 45:
+            lines.append(f"\n*…and {len(affected) - 45} additional downstream nodes.*")
+        lines.append("")
+
+    if not twins and not affected:
+        lines.append("_No cross-layer dependents or unupdated structural twins impacted by this diff._\n")
+
+    body = "\n".join(lines)
+    if len(body) > MAX_MARKDOWN_CHARS:
+        body = body[:MAX_MARKDOWN_CHARS] + "\n\n*(Output truncated to fit GitHub comment limit.)*\n"
+    return body

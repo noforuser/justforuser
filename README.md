@@ -4,23 +4,23 @@
 
 > **Try it in your browser:** **[https://justforuser.onrender.com](https://justforuser.onrender.com)** *(Click **"One-Click Reviewer Demo Access"** to explore without registration)*
 
-**Cross-Stack Blast Radius, AST Structural Clone Detection, Tamper-Evident Audit Logs & VS Code / MCP Integration**
+**Cross-Stack Blast Radius, AST Structural Clone Detection, Tamper-Evident Audit Logs & VS Code / MCP Integration (`v0.4.0`)**
 
 `justforuser` is a developer analysis platform built to uncover the blind spots that single-language static analyzers miss:
 
-1. **Cross-Stack Blast Radius:** Connects `.env` configuration keys, SQL / **Prisma** / **SQLAlchemy** / **JPA** schemas, **Python (FastAPI/Flask)**, **Node (Express)**, **Java (Spring Boot)**, and **Go (Gin/Echo/net-http)** backend routes, and **React/TypeScript** frontend `fetch` calls in a **unified dependency graph**.
-2. **AST Structural & Cross-Language Twins:** Strips variable/function identifiers and compares normalized Abstract Syntax Tree (AST) control-flow skeletons (`Python`, `TypeScript/JS`, `Java`, `Go`) to catch duplicated business logic — even across **different programming languages**.
-3. **Instant Public GitHub Repository Scanner:** Paste any public `https://github.com/owner/repo` URL directly into the dashboard switcher to stream, sandbox-extract, and map its architecture in seconds.
-4. **Drag-and-Drop "What-If" Refactor Sandbox:** Simulate moving functions across modules or consolidating structural twins *before* editing code — computing module coupling deltas, circular dependency deltas (Tarjan SCC), and required import rewrites in real time.
-5. **Git Diff & Pull Request Shield (`jfu diff` + GitHub Actions CI):** Maps `git diff` hunks to graph symbols, computes PR blast radius, and flags **Unupdated Twin Alerts** whenever a function is modified while its structural clone elsewhere is forgotten.
-3. **Security, OAuth 2.0 & Tamper-Evident Audit Trail:**
+1. **Deep Cross-Stack Blast Radius:** Connects `.env` configuration keys, SQL / **Prisma** / **SQLAlchemy** / **JPA** schemas & ORM queries (`select(User)`, `session.query(...)`, `db.get(...)`), **Python (FastAPI `APIRouter` / Flask `Blueprint` cross-file prefixes)**, **Node (Express `Router()` + `app.use` mounts)**, **Java (Spring Boot)**, and **Go (Gin/Echo/net-http)** backend routes, and **React/TypeScript** frontend `fetch` calls (with `tsconfig.json` `paths` / `extends` alias resolution and `snake_case ↔ camelCase` DTO field matching) in a **unified dependency graph**.
+2. **AST Structural & Cross-Language Twins (with Noise Control):** Strips variable/function identifiers and compares normalized Abstract Syntax Tree (AST) control-flow skeletons (`Python`, `TypeScript/JS`, `Java`, `Go`) to catch duplicated business logic — even across **different programming languages**. Supports `# jfu:ignore` / `// jfu:ignore` directives and `.jfu-baseline.json` (`jfu clones --write-baseline`) with automatic >35% token-divergence re-surfacing.
+3. **Instant Public GitHub Repository Scanner & Multi-User Isolation:** Paste any public `https://github.com/owner/repo` URL directly into the dashboard switcher to stream, sandbox-extract, and map its architecture in seconds — backed by per-session project isolation and a file-tree fingerprinted LRU analysis cache.
+4. **Drag-and-Drop "What-If" Refactor Sandbox:** Simulate moving functions across modules or consolidating structural twins *before* editing code — preserving shared cross-file imports and computing module coupling deltas, circular dependency deltas (Tarjan SCC), and required import rewrites in real time (1:1 Python + TypeScript engine parity).
+5. **Git Diff & Pull Request Shield (`jfu diff --markdown` + Sticky PR Comment Action):** Maps `git diff` hunks to graph symbols, computes PR blast radius, flags **Unupdated Twin Alerts** whenever a function is modified while its structural clone elsewhere is forgotten, and posts/updates a single sticky Markdown review comment on GitHub Pull Requests (`.github/workflows/pr-shield.yml`).
+6. **Security, OAuth 2.0 & Tamper-Evident Audit Trail:**
    - Local accounts secured with CSPRNG-salted `scrypt` hashing, constant-time `hmac.compare_digest`, HTTP-only session cookies, and brute-force rate limiting.
    - Built-in **GitHub & Google OAuth 2.0** authorization flows.
    - One-time **Personal Access Tokens (`jfu_pat_...`)** stored as `SHA-256` digests on the server and inside the OS keychain (`SecretStorage`) in VS Code.
    - **HMAC-SHA256 Hash-Chained Audit Logs:** Every authentication, token, project scan, and MCP tool event links cryptographically to `prev_hash → entry_hash`, making database log tampering immediately detectable.
-4. **VS Code Extension & Model Context Protocol (MCP):**
-   - Ships with an MCP stdio server (`jfu mcp`) and a native VS Code extension (`vscode-ext/`) providing inline **CodeLens** blast/twin counts, **Problems** diagnostics, an embedded blueprint Webview, and automatic tool registration for VS Code AI assistants.
-5. **Internationalization (`i18n`):** Defaults to **English (`EN`)** with built-in **Turkish (`TR`)** and automatic system-locale switching.
+7. **VS Code Extension & Model Context Protocol (MCP):**
+   - Ships with a cached MCP stdio server (`jfu mcp`) and a native VS Code extension (`vscode-ext/`) providing inline **CodeLens** blast/twin counts, **Problems** diagnostics, an embedded blueprint Webview, and automatic tool registration for VS Code AI assistants.
+8. **Internationalization (`i18n`):** Defaults to **English (`EN`)** with built-in **Turkish (`TR`)** and automatic system-locale switching.
 
 ---
 

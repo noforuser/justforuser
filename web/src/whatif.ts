@@ -1,4 +1,4 @@
-// Client-side What-If Architecture Refactoring & Twin Consolidation engine.
+// Client-side What-If Architecture Refactoring & Twin Consolidation engine (1:1 parity with engine/whatif.py).
 import type { AnalysisData, GNode } from "./types";
 
 export interface MoveSimulation {
@@ -22,6 +22,7 @@ export interface MergeSimulation {
   savedTokens: number;
   eliminatedClones: number;
   reroutedCallers: { caller: string; file: string }[];
+  verdict: "improved" | "neutral";
 }
 
 function buildFileEdges(
@@ -31,6 +32,7 @@ function buildFileEdges(
   destFile?: string,
 ): Set<string> {
   const edges = new Set<string>();
+  const symbolFilePairs = new Set<string>();
   const fileOf = (id: string): string | null => {
     if (movedId && id === movedId) return destFile ?? null;
     return nodeMap.get(id)?.file ?? null;
@@ -38,21 +40,52 @@ function buildFileEdges(
   const origFile = movedId ? (nodeMap.get(movedId)?.file ?? null) : null;
 
   for (const e of data.edges) {
-    if (e.kind === "contains" || e.kind === "defines" || e.kind === "belongs_to") continue;
-    if (e.kind === "imports" && movedId) {
-      const sf = nodeMap.get(e.source)?.file;
-      const tf = nodeMap.get(e.target)?.file;
-      if (sf && tf && sf !== tf && sf !== origFile && tf !== origFile) {
-        edges.add(`${sf}>>>${tf}`);
-      }
-      continue;
-    }
+    if (e.kind === "contains" || e.kind === "defines" || e.kind === "belongs_to" || e.kind === "imports") continue;
     const sf = fileOf(e.source);
     const tf = fileOf(e.target);
     if (sf && tf && sf !== tf) {
-      edges.add(`${sf}>>>${tf}`);
+      const key = `${sf}>>>${tf}`;
+      edges.add(key);
+      symbolFilePairs.add(key);
     }
   }
+
+  const movedCalleesFiles = new Set<string>();
+  const movedCallersFiles = new Set<string>();
+  if (movedId) {
+    for (const e of data.edges) {
+      if (e.kind === "contains" || e.kind === "defines" || e.kind === "belongs_to" || e.kind === "imports") continue;
+      if (e.source === movedId) {
+        const tf = nodeMap.get(e.target)?.file;
+        if (tf && tf !== origFile) movedCalleesFiles.add(tf);
+      } else if (e.target === movedId) {
+        const sf = nodeMap.get(e.source)?.file;
+        if (sf && sf !== origFile) movedCallersFiles.add(sf);
+      }
+    }
+  }
+
+  for (const e of data.edges) {
+    if (e.kind !== "imports") continue;
+    const sf = nodeMap.get(e.source)?.file;
+    const tf = nodeMap.get(e.target)?.file;
+    if (!sf || !tf || sf === tf) continue;
+    if (movedId && origFile) {
+      if (sf === origFile && movedCalleesFiles.has(tf) && !symbolFilePairs.has(`${origFile}>>>${tf}`)) continue;
+      if (tf === origFile && movedCallersFiles.has(sf) && !symbolFilePairs.has(`${sf}>>>${origFile}`)) continue;
+    }
+    edges.add(`${sf}>>>${tf}`);
+  }
+
+  if (movedId && origFile && destFile && origFile !== destFile) {
+    for (const e of data.edges) {
+      if (e.source === movedId && (e.kind === "calls" || e.kind === "uses")) {
+        const tf = nodeMap.get(e.target)?.file;
+        if (tf === origFile) edges.add(`${destFile}>>>${origFile}`);
+      }
+    }
+  }
+
   return edges;
 }
 
@@ -108,6 +141,12 @@ function findCycles(edgeSet: Set<string>): string[][] {
   return sccs;
 }
 
+export function computeVerdict(cyclesDelta: number, couplingDelta: number): "improved" | "neutral" | "caution" {
+  if (cyclesDelta < 0 || (cyclesDelta === 0 && couplingDelta < 0)) return "improved";
+  if (cyclesDelta > 0 || couplingDelta > 0) return "caution";
+  return "neutral";
+}
+
 export function runMoveSimulation(data: AnalysisData, nodeId: string, targetFile: string): MoveSimulation | null {
   const nodeMap = new Map(data.nodes.map((n) => [n.id, n]));
   const node = nodeMap.get(nodeId);
@@ -138,12 +177,6 @@ export function runMoveSimulation(data: AnalysisData, nodeId: string, targetFile
 
   const couplingDelta = after.size - before.size;
   const cyclesDelta = cyclesAfter.length - cyclesBefore.length;
-  const verdict =
-    cyclesDelta < 0 || (cyclesDelta === 0 && couplingDelta < 0)
-      ? "improved"
-      : cyclesDelta > 0 || couplingDelta > 1
-        ? "caution"
-        : "neutral";
 
   return {
     node,
@@ -156,7 +189,7 @@ export function runMoveSimulation(data: AnalysisData, nodeId: string, targetFile
     cyclesAfter,
     cyclesDelta,
     rewrites,
-    verdict,
+    verdict: computeVerdict(cyclesDelta, couplingDelta),
   };
 }
 
@@ -174,12 +207,15 @@ export function runMergeSimulation(data: AnalysisData, keepId: string, removeId:
     }
   }
 
+  const savedTokens = Number(remove.meta?.tokens ?? 0);
+  const eliminatedClones = data.clones.filter((c) => c.a === removeId || c.b === removeId).length;
   return {
     keep,
     remove,
     crossLanguage: keep.lang !== remove.lang,
-    savedTokens: Number(remove.meta?.tokens ?? 0),
-    eliminatedClones: data.clones.filter((c) => c.a === removeId || c.b === removeId).length,
+    savedTokens,
+    eliminatedClones,
     reroutedCallers,
+    verdict: savedTokens > 0 || eliminatedClones > 0 ? "improved" : "neutral",
   };
 }

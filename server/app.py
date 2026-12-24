@@ -1,6 +1,7 @@
 """FastAPI server exposing analysis, authentication, OAuth2, PATs, and tamper-evident audit logs."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
 import threading
@@ -17,6 +18,7 @@ from pydantic import BaseModel
 
 from engine import analyze
 from engine.analyzer import Analysis
+from engine.cache import AnalysisCache, SessionProjects
 from engine.diff_shield import analyze_diff, run_git_diff
 from engine.whatif import simulate_merge_twins, simulate_move
 from server.github_scanner import fetch_github_repo
@@ -110,11 +112,15 @@ def create_app(
         (REPO_ROOT / "examples" / "demo-shop").resolve(),
     }
     store = SecurityStore(db_path=db_path)
-    state: dict[str, object] = {"root": initial_root, "a": analyze(initial_root)}
+    analysis_cache = AnalysisCache(max_entries=16)
+    session_projects = SessionProjects(default_root=initial_root, max_sessions=256)
+    # Warm initial root once
+    analysis_cache.get(initial_root)
     lock = threading.Lock()
 
-    app = FastAPI(title="justforuser", version="0.2.0")
+    app = FastAPI(title="justforuser", version="0.4.0")
     app.state.security = store
+    app.state.analysis_cache = analysis_cache
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -123,8 +129,17 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def current() -> Analysis:
-        return state["a"]  # type: ignore[return-value]
+    def _session_key(req: Request) -> str:
+        raw = _extract_token(req)
+        if raw:
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        return f"anon:{_client_ip(req)}"
+
+    def _active_root(req: Request) -> Path:
+        return session_projects.get_root(_session_key(req))
+
+    def current(req: Request, *, force: bool = False) -> Analysis:
+        return analysis_cache.get(_active_root(req), force=force)
 
     def get_optional_user(req: Request) -> tuple[AuthUser, str] | None:
         return store.authenticate_token(_extract_token(req))
@@ -420,8 +435,8 @@ def create_app(
     # ================================================================ ANALYSIS
 
     @app.get("/api/analysis")
-    def get_analysis(auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
-        data = current().to_dict(with_snippets=True)
+    def get_analysis(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        data = current(req).to_dict(with_snippets=True)
         presets = []
         demo = REPO_ROOT / "examples" / "demo-shop"
         if demo.is_dir():
@@ -433,18 +448,17 @@ def create_app(
     @app.post("/api/rescan")
     def rescan(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
         user, ctype = auth
-        with lock:
-            root = state["root"]
-            state["a"] = analyze(root)  # type: ignore[arg-type]
+        active = _active_root(req)
+        fresh = current(req, force=True)
         store.log_event(
             "scan.rescan",
             user_id=user.id if user else None,
             actor=user.username if user else "anonymous",
             client_type=ctype,
             ip_address=_client_ip(req),
-            meta={"project": Path(str(state["root"])).name},
+            meta={"project": active.name},
         )
-        return current().stats()
+        return fresh.stats()
 
     @app.post("/api/project")
     def switch_project(
@@ -454,7 +468,9 @@ def create_app(
     ) -> dict:
         user, ctype = auth
         target = Path(body.path).expanduser().resolve()
-        if is_public_demo and target not in allowed_demo_roots:
+        with lock:
+            is_allowed = target in allowed_demo_roots
+        if is_public_demo and not is_allowed:
             store.log_event(
                 "security.sandbox_blocked",
                 user_id=user.id if user else None,
@@ -466,9 +482,8 @@ def create_app(
             raise HTTPException(403, "Public demo mode restricts scanning to bundled sample repositories")
         if not target.exists() or not target.is_dir():
             raise HTTPException(400, f"Directory not found: {body.path}")
-        with lock:
-            state["root"] = target
-            state["a"] = analyze(target)
+        analyzed = analysis_cache.get(target)
+        session_projects.set_root(_session_key(req), target)
         store.log_event(
             "project.switched",
             user_id=user.id if user else None,
@@ -477,26 +492,27 @@ def create_app(
             ip_address=_client_ip(req),
             meta={"project": target.name},
         )
-        return current().stats()
+        return analyzed.stats()
 
     @app.get("/api/impact")
-    def get_impact(node: str = Query(...), _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+    def get_impact(req: Request, node: str = Query(...), _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
         try:
-            return current().impact(node)
+            return current(req).impact(node)
         except KeyError:
             raise HTTPException(404, f"Unknown node: {node}")
 
     @app.get("/api/search")
-    def search(q: str = Query(..., min_length=1), _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> list[dict]:
-        return [n.to_dict() for n in current().find(q)]
+    def search(req: Request, q: str = Query(..., min_length=1), _auth: tuple[AuthUser | None, str] = Depends(require_user)) -> list[dict]:
+        return [n.to_dict() for n in current(req).find(q)]
 
     @app.get("/api/snippet")
     def snippet(
+        req: Request,
         node: str = Query(...),
         context: int = 2,
         _auth: tuple[AuthUser | None, str] = Depends(require_user),
     ) -> dict:
-        s = current().snippet(node, context=max(0, min(context, 20)))
+        s = current(req).snippet(node, context=max(0, min(context, 20)))
         if s is None:
             raise HTTPException(404, "No source for this node")
         return s
@@ -509,7 +525,7 @@ def create_app(
     ) -> dict:
         user, ctype = auth
         try:
-            dest, slug = fetch_github_repo(body.repo)
+            dest, slug = fetch_github_repo(body.repo, guard=analysis_cache.lock_for)
         except LookupError as e:
             raise HTTPException(404, str(e))
         except ValueError as e:
@@ -517,10 +533,11 @@ def create_app(
         except Exception as e:
             raise HTTPException(502, str(e))
 
+        resolved_dest = dest.resolve()
+        analyzed = analysis_cache.get(resolved_dest, force=True)
         with lock:
-            allowed_demo_roots.add(dest.resolve())
-            state["root"] = dest
-            state["a"] = analyze(dest)
+            allowed_demo_roots.add(resolved_dest)
+        session_projects.set_root(_session_key(req), resolved_dest)
 
         store.log_event(
             "github.repo_scanned",
@@ -530,27 +547,29 @@ def create_app(
             ip_address=_client_ip(req),
             meta={"repo": slug},
         )
-        return {"repo": slug, "stats": current().stats()}
+        return {"repo": slug, "stats": analyzed.stats()}
 
     @app.get("/api/diff")
     def get_diff_impact(
+        req: Request,
         base: str = Query("HEAD~1"),
         _auth: tuple[AuthUser | None, str] = Depends(require_user),
     ) -> dict:
-        root_path = Path(str(state["root"]))
+        root_path = _active_root(req)
         try:
             raw_diff = run_git_diff(root_path, base=base)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        return analyze_diff(current(), raw_diff)
+        return analyze_diff(current(req), raw_diff)
 
     @app.post("/api/whatif/move")
     def whatif_move(
         body: WhatIfMoveBody,
+        req: Request,
         _auth: tuple[AuthUser | None, str] = Depends(require_user),
     ) -> dict:
         try:
-            return simulate_move(current(), body.node_id, body.target_file)
+            return simulate_move(current(req), body.node_id, body.target_file)
         except KeyError:
             raise HTTPException(404, f"Unknown node: {body.node_id}")
         except ValueError as e:
@@ -559,10 +578,11 @@ def create_app(
     @app.post("/api/whatif/merge-twins")
     def whatif_merge(
         body: WhatIfMergeBody,
+        req: Request,
         _auth: tuple[AuthUser | None, str] = Depends(require_user),
     ) -> dict:
         try:
-            return simulate_merge_twins(current(), body.keep_id, body.remove_id)
+            return simulate_merge_twins(current(req), body.keep_id, body.remove_id)
         except KeyError as e:
             raise HTTPException(404, str(e))
 

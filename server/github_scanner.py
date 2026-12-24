@@ -6,15 +6,18 @@ and Zip-Slip path traversal protection.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import re
 import shutil
 import ssl
+from typing import Any, Callable
 import zipfile
 from pathlib import Path
 
 import httpx
 
+from engine.baseline import BASELINE_FILENAME
 from engine.util import (
     GO_EXT, JAVA_EXT, JS_EXT, PRISMA_EXT, PY_EXT, SQL_EXT, TS_EXT, is_compose_file, is_env_file,
 )
@@ -85,7 +88,11 @@ def extract_zip_safely(zip_bytes: bytes, dest_dir: Path) -> int:
 
             fname = rel_parts[-1]
             ext = Path(fname).suffix.lower()
-            if not (ext in ALLOWED_EXTS or is_env_file(fname) or is_compose_file(fname)):
+            is_cfg = (
+                fname in (BASELINE_FILENAME, "jsconfig.json")
+                or (fname.startswith("tsconfig") and fname.endswith(".json"))
+            )
+            if not (ext in ALLOWED_EXTS or is_env_file(fname) or is_compose_file(fname) or is_cfg):
                 continue
 
             out_path = (dest_resolved / Path(*rel_parts)).resolve()
@@ -100,7 +107,11 @@ def extract_zip_safely(zip_bytes: bytes, dest_dir: Path) -> int:
     return extracted
 
 
-def fetch_github_repo(raw_target: str, cache_base: Path | None = None) -> tuple[Path, str]:
+def fetch_github_repo(
+    raw_target: str,
+    cache_base: Path | None = None,
+    guard: Callable[[Path], Any] | None = None,
+) -> tuple[Path, str]:
     owner, repo, ref = parse_github_target(raw_target)
     base_dir = (cache_base or (Path.home() / ".justforuser" / "github_repos")).resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
@@ -130,7 +141,9 @@ def fetch_github_repo(raw_target: str, cache_base: Path | None = None) -> tuple[
                     raise ValueError("Repository archive exceeds 25 MB public scan limit.")
                 buf.write(chunk)
 
-    count = extract_zip_safely(buf.getvalue(), dest)
+    lock_ctx = guard(dest) if guard is not None else contextlib.nullcontext()
+    with lock_ctx:
+        count = extract_zip_safely(buf.getvalue(), dest)
     if count == 0:
         raise ValueError(f"No supported source files found in '{slug}'.")
     return dest, slug

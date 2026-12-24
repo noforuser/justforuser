@@ -56,7 +56,7 @@ def rel(root: Path, p: Path) -> str:
 
 def read_text(p: Path) -> str:
     try:
-        return p.read_text(encoding="utf-8")
+        return p.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
         return p.read_text(encoding="latin-1")
 
@@ -182,4 +182,160 @@ def parse_schema(sql: str) -> list[tuple[str, int, list[tuple[str, int]]]]:
             cline = sql.count("\n", 0, body_start + off + (len(text) - len(text.lstrip()))) + 1
             cols.append((first.lower(), cline))
         out.append((table, tline, cols))
+    return out
+
+
+# ---------------------------------------------------------------- JSONC / tsconfig & field names
+
+def normalize_field_key(name: str) -> str:
+    """Case- and underscore-insensitive key so `full_name`, `fullName`, `user_id`, `userID` align."""
+    return name.replace("_", "").lower()
+
+
+def join_url_paths(*parts: str) -> str:
+    cleaned = [p.strip("/") for p in parts if p and p.strip("/")]
+    return "/" + "/".join(cleaned) if cleaned else "/"
+
+
+def strip_jsonc(raw: str) -> str:
+    """Strip `//` and `/* */` comments and trailing commas WITHOUT corrupting string literals like `"@/*"`."""
+    out: list[str] = []
+    i, n = 0, len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] not in "\r\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+
+    # Remove trailing commas outside strings
+    cleaned = "".join(out)
+    res: list[str] = []
+    i, n = 0, len(cleaned)
+    in_str = False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            res.append(ch)
+            if ch == "\\" and i + 1 < n:
+                res.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            res.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+            res.append(ch)
+            i += 1
+        else:
+            res.append(ch)
+            i += 1
+    return "".join(res)
+
+
+def load_tsconfig_paths(root: Path) -> list[tuple[str, str, dict[str, list[str]]]]:
+    """Discover tsconfig/jsconfig files and return `[(scope_dir_posix, base_dir_posix, paths_dict)]`."""
+    import json
+    import posixpath
+
+    configs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".venv")]
+        for fn in filenames:
+            if fn == "jsconfig.json" or (fn.startswith("tsconfig") and fn.endswith(".json")):
+                configs.append(Path(dirpath) / fn)
+
+    def read_cfg(cfg_path: Path, seen: set[Path]) -> tuple[str | None, dict[str, list[str]]]:
+        resolved = cfg_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            return None, {}
+        seen.add(resolved)
+        try:
+            data = json.loads(strip_jsonc(read_text(resolved)))
+        except Exception:
+            return None, {}
+        if not isinstance(data, dict):
+            return None, {}
+
+        parent_base: str | None = None
+        parent_paths: dict[str, list[str]] = {}
+        ext = data.get("extends")
+        ext_list = [ext] if isinstance(ext, str) else (ext if isinstance(ext, list) else [])
+        for ext_item in ext_list:
+            if isinstance(ext_item, str) and (ext_item.startswith(".") or "/" in ext_item):
+                cand = (resolved.parent / ext_item)
+                if cand.is_dir():
+                    cand = cand / "tsconfig.json"
+                elif not cand.is_file():
+                    cand_json = Path(str(cand) + ".json")
+                    if cand_json.is_file():
+                        cand = cand_json
+                pb, pp = read_cfg(cand, seen)
+                if pb is not None:
+                    parent_base = pb
+                parent_paths.update(pp)
+
+        raw_co = data.get("compilerOptions")
+        co = raw_co if isinstance(raw_co, dict) else {}
+        raw_base = co.get("baseUrl")
+        if isinstance(raw_base, str):
+            base_abs = (resolved.parent / raw_base).resolve()
+            base_rel = rel(root, base_abs) if (base_abs == root or root in base_abs.parents) else ""
+        elif parent_base is not None:
+            base_rel = parent_base
+        else:
+            # TypeScript 4.1+: `paths` without `baseUrl` resolves relative to the tsconfig directory
+            base_rel = rel(root, resolved.parent) if resolved.parent != root else ""
+
+        merged_paths = dict(parent_paths)
+        raw_paths = co.get("paths")
+        if isinstance(raw_paths, dict):
+            for k, v in raw_paths.items():
+                if isinstance(v, list):
+                    merged_paths[str(k)] = [str(item) for item in v if isinstance(item, str)]
+        return base_rel, merged_paths
+
+    out: list[tuple[str, str, dict[str, list[str]]]] = []
+    for cfg in sorted(configs):
+        scope_dir = rel(root, cfg.parent) if cfg.parent != root else ""
+        base_rel, paths_map = read_cfg(cfg, set())
+        if paths_map or base_rel is not None:
+            out.append((scope_dir, posixpath.normpath(base_rel or ".").lstrip("./"), paths_map))
+    # Sort most-specific directory first
+    out.sort(key=lambda item: -len(item[0]))
     return out

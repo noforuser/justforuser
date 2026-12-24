@@ -105,6 +105,34 @@ def structural_tokens(node: Node | None) -> list[str]:
 def parse_go(path: str, source: str) -> FileFacts:
     facts = FileFacts(path=path, lang="go", is_server=True)
     tree = _parser().parse(source.encode("utf-8"))
+    facts.has_syntax_error = tree.root_node.has_error
+
+    ignore_lines: set[int] = set()
+    blank_or_comment: set[int] = {idx for idx, ln in enumerate(source.splitlines(), start=1) if not ln.strip()}
+    stack = [tree.root_node]
+    while stack:
+        cn = stack.pop()
+        if cn.type == "comment":
+            txt = _text(cn)
+            for lno in range(cn.start_point[0] + 1, cn.end_point[0] + 2):
+                blank_or_comment.add(lno)
+                if "jfu:ignore" in txt.lower():
+                    ignore_lines.add(lno)
+        else:
+            stack.extend(cn.children)
+
+    def has_ignore(n: Node) -> bool:
+        if not ignore_lines:
+            return False
+        ln = _line(n)
+        if ln in ignore_lines:
+            return True
+        cur = ln - 1
+        while cur >= 1 and cur in blank_or_comment:
+            if cur in ignore_lines:
+                return True
+            cur -= 1
+        return False
 
     def scan_usage(n: Node, usage: Usage, owner_func: str | None) -> None:
         t = n.type
@@ -161,6 +189,7 @@ def parse_go(path: str, source: str) -> FileFacts:
                 line=_line(child),
                 end_line=child.end_point[0] + 1,
                 tokens=structural_tokens(body),
+                ignore_clones=has_ignore(child),
             )
             if body is not None:
                 scan_usage(body, ff.usage, mname)

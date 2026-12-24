@@ -19,11 +19,17 @@ SEV_STYLE = {"high": "bold red", "medium": "yellow", "low": "dim"}
 LAYER_STYLE = {"frontend": "cyan", "backend": "magenta", "database": "green", "config": "yellow"}
 
 
-def _load(path: str) -> Analysis:
+def _load(path: str, *, apply_baseline: bool = True) -> Analysis:
     t = time.perf_counter()
     with console.status(f"Analyzing [bold]{path}[/]..."):
-        a = analyze(path)
-    console.print(f"[dim]Analyzed {len(a.facts)} source files in {time.perf_counter() - t:.2f}s[/]")
+        a = analyze(path, apply_baseline=apply_baseline)
+    cov = a.coverage
+    extra = f" · {cov['syntax_error_files']} syntax errors" if cov.get("syntax_error_files") else ""
+    sup = f" · {cov['suppressed_clones']} suppressed clones" if cov.get("suppressed_clones") else ""
+    console.print(
+        f"[dim]Analyzed {cov['parsed_files']}/{cov['discovered_files']} files in {time.perf_counter() - t:.2f}s"
+        f" ({cov['resolved_calls']} internal calls linked{extra}{sup})[/]"
+    )
     return a
 
 
@@ -41,7 +47,7 @@ def _short(node_id: str, a: Analysis) -> str:
 
 
 @click.group(help="justforuser - cross-stack blast radius & structural clone analyzer.")
-@click.version_option("0.1.0", prog_name="justforuser")
+@click.version_option("0.4.0", prog_name="justforuser")
 def cli() -> None:
     if sys.platform == "win32":
         try:
@@ -117,8 +123,17 @@ def _print_clones(a: Analysis) -> None:
 
 @cli.command(help="List structural clones (exact, near and cross-language twins).")
 @click.argument("path", type=click.Path(exists=True, file_okay=False), default=".")
-def clones(path: str) -> None:
-    _print_clones(_load(path))
+@click.option("--write-baseline", is_flag=True, help="Record current clones to .jfu-baseline.json.")
+@click.option("--no-baseline", is_flag=True, help="Ignore .jfu-baseline.json when listing clones.")
+def clones(path: str, write_baseline: bool, no_baseline: bool) -> None:
+    from engine.baseline import BASELINE_FILENAME, write_baseline as save_baseline
+    root = Path(path).resolve()
+    a = _load(path, apply_baseline=not (no_baseline or write_baseline))
+    if write_baseline:
+        out_p = save_baseline(a.graph, root / BASELINE_FILENAME)
+        console.print(f"[green]Baseline written to {out_p} ({len(a.graph.clones)} clone pairs recorded)[/]")
+        return
+    _print_clones(a)
 
 
 @cli.command(help="Show what breaks if TARGET changes. TARGET: function name, file path, 'GET /api/x', env key, table, table.column.")
@@ -203,15 +218,28 @@ def serve(path: str, port: int, host: str, no_auth: bool) -> None:
 @click.argument("path", type=click.Path(exists=True, file_okay=False), default=".")
 @click.option("--base", default="HEAD~1", show_default=True, help="Git ref to diff against.")
 @click.option("--json", "as_json", is_flag=True, help="Print raw JSON.")
+@click.option("--markdown", "md_out", type=click.Path(dir_okay=False), default=None, help="Write PR comment Markdown to file (or '-' for stdout).")
+@click.option("--no-baseline", is_flag=True, help="Ignore .jfu-baseline.json.")
 @click.option("--fail-on-twins", is_flag=True, help="Exit with code 1 if a modified function has an unupdated twin.")
-def diff(path: str, base: str, as_json: bool, fail_on_twins: bool) -> None:
-    from engine.diff_shield import analyze_diff, run_git_diff
-    a = _load(path)
-    raw_diff = run_git_diff(Path(path).resolve(), base=base)
+def diff(path: str, base: str, as_json: bool, md_out: str | None, no_baseline: bool, fail_on_twins: bool) -> None:
+    from engine.diff_shield import analyze_diff, format_diff_markdown, run_git_diff
+    a = _load(path, apply_baseline=not no_baseline)
+    try:
+        raw_diff = run_git_diff(Path(path).resolve(), base=base)
+    except ValueError as e:
+        console.print(f"[red]{e}[/]")
+        sys.exit(2)
     res = analyze_diff(a, raw_diff)
+    if md_out:
+        md_text = format_diff_markdown(res, base=base)
+        if md_out == "-":
+            click.echo(md_text)
+        else:
+            Path(md_out).write_text(md_text, encoding="utf-8")
+            console.print(f"[green]Markdown report written to {md_out}[/]")
     if as_json:
         click.echo(json.dumps(res, indent=2, ensure_ascii=False))
-    else:
+    elif md_out != "-":
         risk_style = {"high": "bold red", "medium": "yellow", "low": "green"}[res["risk"]]
         console.print(
             Panel(

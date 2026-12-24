@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 
 from ..util import looks_like_sql
-from .base import FileFacts, FuncFacts, ImportFacts, RouteFacts, Usage
+from .base import FileFacts, FuncFacts, ImportFacts, RouteFacts, RouterMountFacts, Usage
 
 HTTP_CLIENTS = {"requests", "httpx", "session", "client", "http", "aiohttp"}
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 ROUTE_ATTRS = HTTP_METHODS | {"route", "api_route"}
 SERVER_MODULES = {"fastapi", "flask", "django", "starlette", "aiohttp", "sanic", "bottle", "tornado"}
+ORM_QUERY_CALLS = {"select", "update", "delete", "insert", "query", "get", "get_or_404", "add", "merge"}
 
 _BINOP = {
     ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.FloorDiv: "/", ast.Mod: "%",
@@ -166,6 +169,14 @@ def collect_usage(root: ast.AST, usage: Usage, skip_defs: bool = False) -> None:
                         usage.http.append((parts[-1].upper(), url, n.lineno))
                         if first_arg is not None:
                             seen_strings.add(id(first_arg))
+                # SQLAlchemy / Flask-SQLAlchemy ORM queries: select(User), db.get(User, id), session.query(Order)
+                if parts[-1] in ORM_QUERY_CALLS:
+                    for arg in n.args:
+                        if isinstance(arg, ast.Name):
+                            usage.orm_refs.add(arg.id)
+                        elif isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name):
+                            usage.orm_refs.add(arg.value.id)
+                            usage.orm_col_refs.add((arg.value.id, arg.attr.lower()))
         elif isinstance(n, ast.Subscript):
             base = _dotted(n.value)
             if base in {"os.environ", "environ"}:
@@ -174,6 +185,11 @@ def collect_usage(root: ast.AST, usage: Usage, skip_defs: bool = False) -> None:
                     usage.env.setdefault(key, n.lineno)
         elif isinstance(n, ast.Attribute):
             usage.props.add(n.attr)
+            if isinstance(n.value, ast.Name):
+                if n.attr == "query":
+                    usage.orm_refs.add(n.value.id)
+                else:
+                    usage.orm_col_refs.add((n.value.id, n.attr.lower()))
         elif isinstance(n, ast.Assign):
             for t in n.targets:
                 if isinstance(t, ast.Name) and t.id == "__tablename__":
@@ -192,6 +208,47 @@ def collect_usage(root: ast.AST, usage: Usage, skip_defs: bool = False) -> None:
 
 # ------------------------------------------------------------ routes
 
+def _kw_str(call: ast.Call, key: str) -> tuple[bool, str | None]:
+    for kw in call.keywords:
+        if kw.arg == key:
+            return True, _str_value(kw.value)
+    return False, None
+
+
+def _extract_ignore_lines(source: str) -> tuple[set[int], set[int]]:
+    """Return `(ignore_comment_lines, all_comment_or_blank_lines)` using Python's real tokenizer."""
+    ignore_lines: set[int] = set()
+    comment_lines: set[int] = set()
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if not line.strip():
+            comment_lines.add(idx)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT:
+                lno = tok.start[0]
+                comment_lines.add(lno)
+                if "jfu:ignore" in tok.string.lower():
+                    ignore_lines.add(lno)
+    except tokenize.TokenError:
+        pass
+    return ignore_lines, comment_lines
+
+
+def _has_jfu_ignore(fn: ast.FunctionDef | ast.AsyncFunctionDef, ignore_lines: set[int], comment_lines: set[int]) -> bool:
+    if not ignore_lines:
+        return False
+    top_line = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
+    for ln in range(top_line, fn.lineno + 1):
+        if ln in ignore_lines:
+            return True
+    cur = top_line - 1
+    while cur >= 1 and cur in comment_lines:
+        if cur in ignore_lines:
+            return True
+        cur -= 1
+    return False
+
+
 def _routes_from_decorators(fn: ast.FunctionDef | ast.AsyncFunctionDef, qualname: str) -> list[RouteFacts]:
     out = []
     for dec in fn.decorator_list:
@@ -200,6 +257,7 @@ def _routes_from_decorators(fn: ast.FunctionDef | ast.AsyncFunctionDef, qualname
         attr = dec.func.attr
         if attr not in ROUTE_ATTRS:
             continue
+        owner = _dotted(dec.func.value)
         path = _str_value(dec.args[0]) if dec.args else None
         if path is None:
             for kw in dec.keywords:
@@ -212,8 +270,44 @@ def _routes_from_decorators(fn: ast.FunctionDef | ast.AsyncFunctionDef, qualname
             if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
                 methods = [m.upper() for m in (_str_value(e) for e in kw.value.elts) if m]
         for m in methods or ["GET"]:
-            out.append(RouteFacts(m, path, qualname, dec.lineno))
+            out.append(RouteFacts(m, path, qualname, dec.lineno, router=owner))
     return out
+
+
+def _collect_router_stmt(stmt: ast.stmt, facts: FileFacts) -> None:
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+        val = stmt.value
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        if isinstance(val, ast.Call):
+            callee = (_dotted(val.func) or "").split(".")[-1]
+            if callee in ("APIRouter", "FastAPI", "Flask", "Blueprint"):
+                prefix = ""
+                if callee == "APIRouter":
+                    _, p = _kw_str(val, "prefix")
+                    prefix = p or (_str_value(val.args[0]) if val.args else "") or ""
+                elif callee == "Blueprint":
+                    _, p = _kw_str(val, "url_prefix")
+                    prefix = p or ""
+                for tg in targets:
+                    if isinstance(tg, ast.Name):
+                        facts.routers[tg.id] = prefix
+                        facts.is_server = True
+    elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        call = stmt.value
+        if isinstance(call.func, ast.Attribute) and call.args:
+            parent = _dotted(call.func.value)
+            method = call.func.attr
+            child = _dotted(call.args[0])
+            if parent and child and method == "include_router":
+                _, p = _kw_str(call, "prefix")
+                facts.router_mounts.append(RouterMountFacts(parent=parent, child=child, prefix=p or "", override=False))
+                facts.is_server = True
+            elif parent and child and method == "register_blueprint":
+                has_kw, p = _kw_str(call, "url_prefix")
+                facts.router_mounts.append(
+                    RouterMountFacts(parent=parent, child=child, prefix=p or "", override=bool(has_kw and p is not None))
+                )
+                facts.is_server = True
 
 
 # ------------------------------------------------------------ entry
@@ -223,7 +317,10 @@ def parse_python(path: str, source: str) -> FileFacts:
     try:
         tree = ast.parse(source)
     except SyntaxError:
+        facts.has_syntax_error = True
         return facts
+
+    ignore_lines, comment_lines = _extract_ignore_lines(source)
 
     def handle_func(fn: ast.FunctionDef | ast.AsyncFunctionDef, prefix: str = "") -> None:
         qual = prefix + fn.name
@@ -235,6 +332,7 @@ def parse_python(path: str, source: str) -> FileFacts:
             qualname=qual, name=fn.name, line=fn.lineno,
             end_line=getattr(fn, "end_lineno", fn.lineno) or fn.lineno,
             tokens=structural_tokens(body),
+            ignore_clones=_has_jfu_ignore(fn, ignore_lines, comment_lines),
         )
         collect_usage(fn, ff.usage, skip_defs=True)
         facts.functions.append(ff)
@@ -242,6 +340,8 @@ def parse_python(path: str, source: str) -> FileFacts:
         for inner in body:
             if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 handle_func(inner, prefix=qual + ".")
+            else:
+                _collect_router_stmt(inner, facts)
 
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -269,8 +369,10 @@ def parse_python(path: str, source: str) -> FileFacts:
                             tcols.append((sub.target.id.lower(), sub.lineno))
             if tname:
                 facts.orm_models.append((tname, tline, tcols))
+                facts.orm_class_tables[stmt.name] = tname
             collect_usage(stmt, facts.module, skip_defs=True)
         else:
+            _collect_router_stmt(stmt, facts)
             collect_usage(stmt, facts.module)
 
         if isinstance(stmt, ast.Import):

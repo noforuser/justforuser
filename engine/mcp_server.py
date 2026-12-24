@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from engine import analyze
+from engine.cache import AnalysisCache
 from server.security import SecurityStore
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -95,6 +95,7 @@ class McpDispatcher:
         self.default_root = default_root.resolve()
         self.store = store
         self.token = token or os.getenv("JFU_TOKEN")
+        self._cache = AnalysisCache(max_entries=8)
 
     def _resolve_actor(self) -> tuple[int | None, str]:
         if self.store and self.token:
@@ -120,7 +121,7 @@ class McpDispatcher:
         if not root.is_dir():
             return {"isError": True, "content": [{"type": "text", "text": f"Directory not found: {root}"}]}
 
-        a = analyze(root)
+        a = self._cache.get(root)
         self._log_tool(name, root)
 
         if name == "jfu_scan_summary":
@@ -184,7 +185,7 @@ class McpDispatcher:
                 "result": {
                     "protocolVersion": client_proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "justforuser", "version": "0.2.0"},
+                    "serverInfo": {"name": "justforuser", "version": "0.4.0"},
                 },
             }
 
