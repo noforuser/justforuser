@@ -9,7 +9,14 @@ from ..util import looks_like_sql
 from .base import FileFacts, FuncFacts, ImportFacts, RouteFacts, RouterMountFacts, Usage
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
-SERVER_MODULES = {"express", "koa", "fastify", "@nestjs/core", "@nestjs/common", "hono", "@hapi/hapi", "restify"}
+EXPORTED_HTTP_HANDLERS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+DOM_GLOBALS = {"window", "document", "localStorage", "sessionStorage", "navigator"}
+SERVER_MODULES = {
+    "express", "koa", "fastify", "@nestjs/core", "@nestjs/common", "hono", "@hapi/hapi", "restify",
+    "next/server", "pg", "mysql2", "better-sqlite3", "sqlite3", "@prisma/client", "typeorm",
+    "drizzle-orm", "mongoose", "sequelize", "knex", "kysely", "ioredis", "redis", "bullmq",
+    "bcrypt", "bcryptjs", "argon2", "jsonwebtoken", "nodemailer",
+}
 FUNC_VALUE_TYPES = {"arrow_function", "function_expression", "function", "generator_function"}
 CMP_OPS = {"==": "==", "===": "==", "!=": "!=", "!==": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=",
            "in": "in", "instanceof": "=="}
@@ -255,6 +262,14 @@ def parse_js(path: str, source: str) -> FileFacts:
 
     def scan(n: Node, usage: Usage, current: FuncFacts | None) -> None:
         t = n.type
+        if t in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
+            facts.has_jsx = True
+        elif t == "expression_statement" and current is None and n.named_child_count == 1:
+            lit = _str_value(n.named_children[0])
+            if lit in ("use client", "use server"):
+                facts.directives.add(lit)
+                if lit == "use server":
+                    facts.is_server = True
         if t == "call_expression":
             handle_call(n, usage)
         elif t == "member_expression":
@@ -262,10 +277,14 @@ def parse_js(path: str, source: str) -> FileFacts:
             if prop is not None:
                 usage.props.add(_text(prop))
             d = _dotted(n)
-            if d and (d.startswith("process.env.") or d.startswith("import.meta.env.")) and d.count(".") >= 2:
-                key = d.rsplit(".", 1)[-1]
-                if key not in ("env",):
-                    usage.env.setdefault(key, _line(n))
+            if d:
+                head = d.split(".", 1)[0]
+                if head in DOM_GLOBALS:
+                    facts.dom_globals.add(head)
+                if (d.startswith("process.env.") or d.startswith("import.meta.env.")) and d.count(".") >= 2:
+                    key = d.rsplit(".", 1)[-1]
+                    if key not in ("env",):
+                        usage.env.setdefault(key, _line(n))
         elif t == "subscript_expression":
             if _dotted(n.child_by_field_name("object")) in ("process.env", "import.meta.env"):
                 key = _str_value(n.child_by_field_name("index"))
@@ -283,6 +302,10 @@ def parse_js(path: str, source: str) -> FileFacts:
                 for c in n.named_children:
                     if c.type == "identifier":
                         facts.exports_default_router = _text(c)
+            for c in n.named_children:
+                fn_nm, _ = func_name(c)
+                if fn_nm in EXPORTED_HTTP_HANDLERS:
+                    facts.is_server = True
         elif t == "assignment_expression":
             lhs = _dotted(n.child_by_field_name("left"))
             rhs = n.child_by_field_name("right")
@@ -413,6 +436,9 @@ def parse_js(path: str, source: str) -> FileFacts:
         facts.imports.append(imp)
 
     scan(tree.root_node, facts.module, None)
-    if any(imp.spec in SERVER_MODULES for imp in facts.imports):
+    if any(
+        imp.spec in SERVER_MODULES or imp.spec.startswith("node:")
+        for imp in facts.imports
+    ):
         facts.is_server = True
     return facts

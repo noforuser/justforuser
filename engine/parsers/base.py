@@ -67,5 +67,8 @@ class FileFacts:
     exports_default_router: str | None = None
     orm_models: list[tuple[str, int, list[tuple[str, int]]]] = field(default_factory=list)
     orm_class_tables: dict[str, str] = field(default_factory=dict)  # ClassName -> table_name
+    has_jsx: bool = False
+    directives: set[str] = field(default_factory=set)
+    dom_globals: set[str] = field(default_factory=set)
     is_server: bool = False
     has_syntax_error: bool = False

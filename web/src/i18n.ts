@@ -829,3 +829,93 @@ export function describeNode(locale: Locale, n: GNode): string {
       return n.label;
   }
 }
+
+const ROLE_LABELS: Record<Locale, Record<string, string>> = {
+  tr: {
+    ui_component: "UI Bileşeni",
+    api_client: "HTTP / API İstemcisi",
+    api_handler: "API Rota İşleyicisi",
+    data_access: "Veri Erişim & Sorgu",
+    orm_schema: "ORM Şema Modeli",
+    business_logic: "İş Mantığı / Servis",
+    shared_contract: "Ortak Modül (Backend + Frontend)",
+  },
+  en: {
+    ui_component: "UI Component",
+    api_client: "HTTP / API Client",
+    api_handler: "API Route Handler",
+    data_access: "Data Access & Query",
+    orm_schema: "ORM Schema Model",
+    business_logic: "Business Logic / Service",
+    shared_contract: "Shared Module (Backend + Frontend)",
+  },
+};
+
+const REASON_LABELS: Record<Locale, Record<string, string>> = {
+  tr: {
+    jsx_ast: "JSX arayüz sözdizimi",
+    use_client: '"use client" direktifi',
+    dom_api: "Tarayıcı DOM API",
+    ui_framework: "Arayüz kütüphanesi importu",
+    ui_hooks: "UI / React Hook kullanımı",
+    client_env: "İstemci ortam anahtarı",
+    http_client: "HTTP API istemci çağrısı",
+    http_route_def: "HTTP endpoint/router tanımı",
+    use_server: '"use server" direktifi',
+    orm_model_def: "ORM tablo modeli",
+    orm_schema_ast: "ORM şema tanımı",
+    node_runtime: "Node.js sunucu modülü",
+    server_framework: "Sunucu çatısı importu",
+    db_driver: "Veritabanı / ORM sürücüsü",
+    server_runtime: "Sunucu çalışma zamanı API",
+    sql_orm_query: "SQL / ORM veritabanı sorgusu",
+    server_env: "Sunucu .env okuma",
+    imported_by_backend: "Backend kodu tarafından çağrılıyor",
+    imported_by_frontend: "Frontend kodu tarafından çağrılıyor",
+    shared_graph: "Hem Backend hem Frontend çağırıyor",
+    lang_runtime_default: "Sunucu çalışma zamanı",
+    lang_browser_default: "İstemci betiği",
+  },
+  en: {
+    jsx_ast: "JSX UI syntax",
+    use_client: '"use client" directive',
+    dom_api: "Browser DOM API",
+    ui_framework: "UI framework import",
+    ui_hooks: "UI / React hooks",
+    client_env: "Client env prefix",
+    http_client: "HTTP API client call",
+    http_route_def: "HTTP route/router definition",
+    use_server: '"use server" directive',
+    orm_model_def: "ORM table model",
+    orm_schema_ast: "ORM schema definition",
+    node_runtime: "Node.js runtime module",
+    server_framework: "Server framework import",
+    db_driver: "Database / ORM driver",
+    server_runtime: "Server runtime API",
+    sql_orm_query: "SQL / ORM query execution",
+    server_env: "Server .env read",
+    imported_by_backend: "Imported by backend code",
+    imported_by_frontend: "Imported by frontend code",
+    shared_graph: "Imported by Backend & Frontend",
+    lang_runtime_default: "Server runtime",
+    lang_browser_default: "Client script",
+  },
+};
+
+export function describeSemanticRole(
+  locale: Locale,
+  n: GNode,
+): { title: string; roleLabel: string; reasons: string[] } | null {
+  const role = typeof n.meta?.role === "string" ? n.meta.role : null;
+  if (!role) return null;
+  const rawReasons = Array.isArray(n.meta?.stack_reasons)
+    ? (n.meta.stack_reasons as unknown[]).filter((x): x is string => typeof x === "string")
+    : [];
+  const roleLabel = ROLE_LABELS[locale][role] ?? role;
+  const reasons = rawReasons.map((r) => REASON_LABELS[locale][r] ?? r);
+  return {
+    title: locale === "tr" ? "Kod Analizi Tespiti" : "AST Stack Detection",
+    roleLabel,
+    reasons,
+  };
+}

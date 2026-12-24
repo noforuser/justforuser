@@ -705,3 +705,95 @@ def test_about_license_and_desktop_endpoints(tmp_path: Path):
 
     assert rc.post("/api/project/close").status_code == 200
     assert rc.get("/api/analysis").json()["empty"] is True
+
+
+def test_folder_agnostic_ast_and_graph_stack_inference(tmp_path: Path):
+    """Even when folder names are random or deliberately backwards, AST + graph propagation stacks code accurately."""
+    # 1. Pure ORM schema inside random folder `kutu_99/` -> must stack as `database` (`orm_schema`)
+    (tmp_path / "kutu_99").mkdir()
+    (tmp_path / "kutu_99" / "tablolar.py").write_text(
+        "class Siparis:\n"
+        "    __tablename__ = 'siparisler'\n"
+        "    id = Column('Integer')\n"
+        "    toplam_tutar = Column('Numeric')\n",
+        encoding="utf-8",
+    )
+
+    # 2. Pure TypeScript math helper inside `armut/` (ZERO framework imports!)
+    #    Imported ONLY by an Express server inside a folder misleadingly named `frontend/`!
+    (tmp_path / "armut").mkdir()
+    (tmp_path / "armut" / "hesap_motoru.ts").write_text(
+        "export function kdvEkle(tutar: number): number {\n"
+        "  return tutar * 1.2;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "sunucu_kapi.ts").write_text(
+        "import express from 'express';\n"
+        "import { kdvEkle } from '../armut/hesap_motoru';\n"
+        "const app = express();\n"
+        "app.get('/api/siparis/:id', (req, res) => {\n"
+        "  const q = 'SELECT id, toplam_tutar FROM siparisler';\n"
+        "  return res.json({ toplamTutar: kdvEkle(100), q });\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    # 3. React JSX UI placed inside a folder misleadingly named `backend/`, importing a pure TS helper in `elma/`
+    (tmp_path / "elma").mkdir()
+    (tmp_path / "elma" / "formatlayici.ts").write_text(
+        "export function paraYaz(n: number): string {\n"
+        "  return `${n} TL`;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "Gorunum.tsx").write_text(
+        "import { useState } from 'react';\n"
+        "import { paraYaz } from '../elma/formatlayici';\n"
+        "export async function SiparisKarti() {\n"
+        "  const [acik] = useState(true);\n"
+        "  const r = await fetch('/api/siparis/1');\n"
+        "  const d = await r.json();\n"
+        "  return <div>{acik ? paraYaz(d.toplamTutar) : ''}</div>;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # 4. Python Streamlit UI inside `rastgele/` -> must stack as `frontend` (NOT `backend`!)
+    (tmp_path / "rastgele").mkdir()
+    (tmp_path / "rastgele" / "analiz_ekrani.py").write_text(
+        "import streamlit as st\n"
+        "def ciz_panel():\n"
+        "    return st.title('Merhaba')\n",
+        encoding="utf-8",
+    )
+
+    a = analyze(tmp_path)
+    nodes = a.graph.nodes
+
+    # Pure ORM schema file -> database
+    assert nodes["file:kutu_99/tablolar.py"].layer == "database"
+    assert nodes["file:kutu_99/tablolar.py"].meta["role"] == "orm_schema"
+
+    # Express server inside `frontend/` folder + pure TS helper inside `armut/` -> BOTH backend!
+    assert nodes["file:frontend/sunucu_kapi.ts"].layer == "backend"
+    assert nodes["func:armut/hesap_motoru.ts::kdvEkle"].layer == "backend"
+    assert "imported_by_backend" in nodes["func:armut/hesap_motoru.ts::kdvEkle"].meta["stack_reasons"]
+
+    # React JSX inside `backend/` folder + pure TS formatter inside `elma/` -> BOTH frontend!
+    assert nodes["func:backend/Gorunum.tsx::SiparisKarti"].layer == "frontend"
+    assert nodes["func:backend/Gorunum.tsx::SiparisKarti"].meta["role"] == "ui_component"
+    assert nodes["func:elma/formatlayici.ts::paraYaz"].layer == "frontend"
+    assert "imported_by_frontend" in nodes["func:elma/formatlayici.ts::paraYaz"].meta["stack_reasons"]
+
+    # Python Streamlit UI -> frontend!
+    assert nodes["func:rastgele/analiz_ekrani.py::ciz_panel"].layer == "frontend"
+
+    # Cross-stack blast radius still links DB column -> Express route (in `frontend/`) -> React JSX (in `backend/`)!
+    imp = a.impact("column:siparisler.toplam_tutar")
+    aff = {x["id"] for x in imp["affected"]}
+    assert "route:GET /api/siparis/{}" in aff
+    assert "func:backend/Gorunum.tsx::SiparisKarti" in aff

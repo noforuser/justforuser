@@ -10,6 +10,7 @@ import {
   type CategoryColorKey,
   type CategoryColors,
   describeNode,
+  describeSemanticRole,
   explainClone,
   explainEdge,
   explainWarning,
@@ -1065,6 +1066,7 @@ function InspectorPanel({
   const kindMeta = getKindMeta(locale);
   const layerMeta = getLayerMeta(locale, colors);
   const riskMeta = getRiskMeta(locale, impact.risk);
+  const semRole = describeSemanticRole(locale, target);
 
   const grouped = new Map<string, typeof impact.affected>();
   for (const a of impact.affected) {
@@ -1087,6 +1089,23 @@ function InspectorPanel({
         </div>
         <h3 className="insp-title">{target.label}</h3>
         <p className="insp-desc">{describeNode(locale, target)}</p>
+        {semRole && (
+          <div className="ast-proof-box">
+            <div className="ast-proof-top">
+              <span className="ast-proof-kicker">{semRole.title}:</span>
+              <b>{semRole.roleLabel}</b>
+            </div>
+            {semRole.reasons.length > 0 && (
+              <div className="ast-proof-tags">
+                {semRole.reasons.map((r, i) => (
+                  <span key={i} className="ast-proof-tag">
+                    {r}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="subtabs compact">
           <button className={rightTab === "impact" ? "on" : ""} onClick={() => setRightTab("impact")}>

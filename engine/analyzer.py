@@ -17,6 +17,7 @@ from .parsers.java_parser import parse_java
 from .parsers.js_parser import parse_js
 from .parsers.prisma_parser import parse_prisma
 from .parsers.python_parser import parse_python
+from .stack_inference import infer_function_role, infer_stacks
 from .util import (
     GO_EXT, JAVA_EXT, JS_EXT, PRISMA_EXT, PY_EXT, SQL_EXT, TS_EXT, discover_files,
     is_compose_file, is_env_file, join_url_paths, load_tsconfig_paths, normalize_field_key,
@@ -271,13 +272,13 @@ def analyze(
     )
     a.coverage["syntax_error_files"] = sum(1 for f in a.facts.values() if f.has_syntax_error)
 
-    # ---------- 2. file & function nodes
+    # ---------- 2. file & function nodes (provisional layer; refined from AST + import graph after step 3)
     for rp, f in a.facts.items():
-        layer = "backend" if (f.lang in ("python", "java", "go") or f.is_server) else "frontend"
-        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang=f.lang, layer=layer))
+        prov_layer = "backend" if (f.lang in ("python", "java", "go") or f.is_server) else "frontend"
+        g.add_node(Node(file_id(rp), M.FILE, rp, file=rp, line=1, lang=f.lang, layer=prov_layer))
         for fn in f.functions:
             g.add_node(Node(func_id(rp, fn.qualname), M.FUNC, fn.qualname, file=rp, line=fn.line,
-                            end_line=fn.end_line, lang=f.lang, layer=layer, meta={"tokens": len(fn.tokens)}))
+                            end_line=fn.end_line, lang=f.lang, layer=prov_layer, meta={"tokens": len(fn.tokens)}))
             g.add_edge(file_id(rp), func_id(rp, fn.qualname), M.CONTAINS)
 
     # ---------- 3. imports -> file edges + local symbol tables
@@ -344,6 +345,31 @@ def analyze(
                         if name in tfuncs:
                             symbols[rp][alias] = func_id(target, name)
                             g.add_edge(file_id(rp), func_id(target, name), M.USES)
+
+    # ---------- 3b. folder-agnostic AST & import-graph stack classification
+    file_import_pairs = [
+        (e.source.removeprefix("file:"), e.target.removeprefix("file:"))
+        for e in g.edges
+        if e.kind == M.IMPORTS and e.source.startswith("file:") and e.target.startswith("file:")
+    ]
+    inferred_stacks = infer_stacks(a.facts, file_import_pairs)
+    for rp, f in a.facts.items():
+        inf = inferred_stacks[rp]
+        fnode = g.nodes[file_id(rp)]
+        fnode.layer = inf.layer
+        fnode.meta["role"] = inf.role
+        fnode.meta["stack_reasons"] = inf.reasons
+        if inf.shared_stack:
+            fnode.meta["shared_stack"] = True
+        for fn in f.functions:
+            fn_node = g.nodes[func_id(rp, fn.qualname)]
+            fn_role, fn_reasons = infer_function_role(fn, f, inf)
+            # Functions inside ORM-only/mixed files that execute logic belong to backend unless UI
+            fn_node.layer = "backend" if inf.layer == "database" else inf.layer
+            fn_node.meta["role"] = fn_role
+            fn_node.meta["stack_reasons"] = fn_reasons
+            if inf.shared_stack:
+                fn_node.meta["shared_stack"] = True
 
     # ---------- 4. call graph
     def scopes(rp: str, f: FileFacts):
@@ -437,8 +463,9 @@ def analyze(
                         f"{rp}:{line} calls {method} {norm} but no backend route matches it (already broken?).",
                         sid))
     requested = {e.target for e in g.edges if e.kind == M.REQUESTS}
+    has_frontend_files = any(inf.layer == "frontend" for inf in inferred_stacks.values())
     for rid, method, path in routes:
-        if rid not in requested and any(f.lang != "python" and not f.is_server for f in a.facts.values()):
+        if rid not in requested and has_frontend_files:
             g.warnings.append(Warning("unused_route", "low", f"Route {method} {path} is never called from the scanned frontend.", rid))
 
     # ---------- 7. env vars
@@ -592,8 +619,7 @@ def analyze(
             callers[e.target].add(e.source)
 
     for sid, rid, rp in request_links:
-        f = a.facts[rp]
-        if f.lang in ("python", "java", "go") or f.is_server:
+        if inferred_stacks[rp].layer != "frontend":
             continue
         # the fetch wrapper + the UI code that calls it (up to 2 levels up)
         consumers, frontier = {sid}, {sid}
