@@ -98,10 +98,26 @@ class AuthUser:
         }
 
 
-def _is_configured_admin(email: str, username: str) -> bool:
-    emails = {e.strip().lower() for e in os.getenv("JFU_ADMIN_EMAILS", "").split(",") if e.strip()}
-    users = {u.strip().lower() for u in os.getenv("JFU_ADMIN_USERS", "noforuser").split(",") if u.strip()}
-    return email.strip().lower() in emails or username.strip().lower() in users
+def _is_configured_admin(
+    email: str,
+    username: str,
+    *,
+    provider: str | None = None,
+    sub: str | None = None,
+    email_verified: bool = False,
+) -> bool:
+    if provider == "github" and sub:
+        gh_ids = {i.strip() for i in os.getenv("JFU_ADMIN_GITHUB_IDS", "").split(",") if i.strip()}
+        if gh_ids:
+            return sub.strip() in gh_ids
+        users = {u.strip().lower() for u in os.getenv("JFU_ADMIN_USERS", "noforuser").split(",") if u.strip()}
+        if username.strip().lower() in users:
+            return True
+    if email_verified:
+        emails = {e.strip().lower() for e in os.getenv("JFU_ADMIN_EMAILS", "").split(",") if e.strip()}
+        if email.strip().lower() in emails:
+            return True
+    return False
 
 
 class SecurityStore:
@@ -460,16 +476,36 @@ class SecurityStore:
         sub: str,
         email: str,
         username: str,
+        email_verified: bool = True,
+        allow_first_user_admin: bool = True,
         ip_address: str | None = None,
     ) -> tuple[AuthUser, str]:
+        if not email_verified:
+            raise PermissionError("unverified_oauth_email")
         email_clean = email.strip().lower()
         now = _utc_iso()
         with self._lock, self._conn() as c:
             row = c.execute(
-                "SELECT * FROM users WHERE (oauth_provider = ? AND oauth_sub = ?) OR lower(email) = ?",
-                (provider, sub, email_clean),
+                "SELECT * FROM users WHERE oauth_provider = ? AND oauth_sub = ?",
+                (provider, sub),
             ).fetchone()
             if row is None:
+                conflict = c.execute(
+                    "SELECT id FROM users WHERE lower(email) = ?",
+                    (email_clean,),
+                ).fetchone()
+                if conflict is not None:
+                    self._append_log_unlocked(
+                        c,
+                        event_type="security.oauth_email_conflict",
+                        user_id=conflict["id"],
+                        actor=email_clean,
+                        client_type="web",
+                        ip_address=ip_address,
+                        meta={"provider": provider},
+                    )
+                    raise PermissionError("oauth_email_conflict")
+
                 base_name = username.strip() or email_clean.split("@")[0]
                 candidate = base_name
                 suffix = 1
@@ -479,22 +515,28 @@ class SecurityStore:
                 has_real_user = c.execute(
                     "SELECT 1 FROM users WHERE oauth_provider IS NULL OR oauth_provider != 'demo' LIMIT 1"
                 ).fetchone()
-                role = "admin" if (not has_real_user or _is_configured_admin(email_clean, candidate)) else "user"
+                is_cfg_admin = _is_configured_admin(
+                    email_clean, candidate, provider=provider, sub=sub, email_verified=email_verified
+                )
+                role = "admin" if ((allow_first_user_admin and not has_real_user) or is_cfg_admin) else "user"
                 cur = c.execute(
                     """
                     INSERT INTO users (email, username, role, oauth_provider, oauth_sub, preferred_lang, created_at, last_login_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (email_clean, candidate, role, provider, sub, 'auto', now, now),
+                    (email_clean, candidate, role, provider, sub, "auto", now, now),
                 )
                 uid = int(cur.lastrowid)
                 row = c.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
             else:
                 uid = row["id"]
-                new_role = "admin" if _is_configured_admin(email_clean, row["username"]) else row["role"]
+                is_cfg_admin = _is_configured_admin(
+                    email_clean, row["username"], provider=provider, sub=sub, email_verified=email_verified
+                )
+                new_role = "admin" if is_cfg_admin else row["role"]
                 c.execute(
-                    "UPDATE users SET last_login_at = ?, role = ?, oauth_provider = COALESCE(oauth_provider, ?), oauth_sub = COALESCE(oauth_sub, ?) WHERE id = ?",
-                    (now, new_role, provider, sub, uid),
+                    "UPDATE users SET last_login_at = ?, role = ?, email = ? WHERE id = ?",
+                    (now, new_role, email_clean, uid),
                 )
                 row = c.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
 

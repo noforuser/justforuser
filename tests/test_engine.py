@@ -170,31 +170,73 @@ def test_public_demo_sandbox_and_demo_login(tmp_path: Path):
     bad_sw = client.post("/api/project", json={"path": str(tmp_path)})
     assert bad_sw.status_code == 403
 
-    # First registered real user gets 'admin' role and can inspect audit logs
-    admin_client = TestClient(app)
-    reg_admin = admin_client.post(
+    # Public demo mode disables open registration
+    reg_blocked = TestClient(app).post(
         "/api/auth/register",
-        json={"email": "owner@example.com", "username": "owner", "password": "OwnerPassword123!"},
+        json={"email": "intruder@example.com", "username": "noforuser", "password": "OwnerPassword123!"},
     )
-    assert reg_admin.status_code == 200
-    assert reg_admin.json()["user"]["role"] == "admin"
+    assert reg_blocked.status_code == 403
 
-    audit = admin_client.get("/api/auth/audit").json()
+    # Admin via GitHub OAuth (verified) can inspect audit logs
+    admin_user, admin_tok = app.state.security.login_or_create_oauth(
+        provider="github",
+        sub="999999",
+        email="admin@example.com",
+        username="noforuser",
+        email_verified=True,
+        allow_first_user_admin=False,
+    )
+    assert admin_user.role == "admin"
+
+    audit = TestClient(app).get("/api/auth/audit", headers={"Authorization": f"Bearer {admin_tok}"}).json()
     assert audit["integrity"]["valid"] is True
     event_types = {e["event_type"] for e in audit["entries"]}
     assert "auth.demo_login" in event_types
     assert "security.sandbox_blocked" in event_types
     assert "security.admin_access_denied" in event_types
 
-    # Second registered user gets 'user' role and is blocked from audit logs (403)
-    user_client = TestClient(app)
-    reg_user = user_client.post(
-        "/api/auth/register",
-        json={"email": "guest2@example.com", "username": "guest2", "password": "GuestPassword123!"},
-    )
-    assert reg_user.status_code == 200
-    assert reg_user.json()["user"]["role"] == "user"
-    assert user_client.get("/api/auth/audit").status_code == 403
+
+def test_security_hardening_regressions(tmp_path: Path):
+    import pytest
+    from engine.diff_shield import run_git_diff
+
+    # 1. .env values must never leak into snippets or standalone HTML reports
+    a = analyze(DEMO)
+    assert a.snippet("env:DATABASE_URL") is None
+    data = a.to_dict(with_snippets=True)
+    assert not any(k.startswith("env:") for k in data["snippets"])
+
+    out_html = tmp_path / "safe-report.html"
+    build_report(a, out_html)
+    assert "sk_test_replace_me" not in out_html.read_text(encoding="utf-8")
+
+    # 2. Local registration with admin username 'noforuser' must NOT grant admin when another user exists
+    app = create_app(DEMO, db_path=tmp_path / "rbac.db", require_auth=True, public_demo=False)
+    c1 = TestClient(app)
+    r1 = c1.post("/api/auth/register", json={"email": "first@example.com", "username": "first", "password": "Password123!"})
+    assert r1.status_code == 200
+    assert r1.json()["user"]["role"] == "admin"
+
+    c2 = TestClient(app)
+    r2 = c2.post("/api/auth/register", json={"email": "fake@example.com", "username": "noforuser", "password": "Password123!"})
+    assert r2.status_code == 200
+    assert r2.json()["user"]["role"] == "user"
+    assert c2.get("/api/auth/audit").status_code == 403
+
+    # 3. OAuth must not hijack an existing local account via email collision or unverified email
+    with pytest.raises(PermissionError):
+        app.state.security.login_or_create_oauth(
+            provider="google", sub="g-1", email="first@example.com", username="hijack", email_verified=True
+        )
+    with pytest.raises(PermissionError):
+        app.state.security.login_or_create_oauth(
+            provider="google", sub="g-2", email="unverified@example.com", username="unv", email_verified=False
+        )
+
+    # 4. git diff option injection (--output=...) must be rejected
+    with pytest.raises(ValueError):
+        run_git_diff(ROOT, base="--output=pwned.txt")
+    assert c1.get("/api/diff", params={"base": "--output=pwned.txt"}).status_code == 400
 
 
 def test_java_go_prisma_and_sqlalchemy_polyglot(tmp_path: Path):

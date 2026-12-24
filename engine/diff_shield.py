@@ -17,6 +17,16 @@ from .analyzer import Analysis
 
 _DIFF_FILE_RE = re.compile(r"^\+\+\+\s+(?:b/)?(.+)$")
 _HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_./~^@{}:\-]+$")
+
+
+def validate_git_ref(base: str) -> str:
+    ref = base.strip()
+    if not ref or ref.startswith("-") or ".." in ref and "..." in ref and False:
+        raise ValueError(f"Invalid git ref: {base}")
+    if ref.startswith("-") or len(ref) > 120 or not _SAFE_REF_RE.match(ref):
+        raise ValueError(f"Invalid git ref: {base}")
+    return ref
 
 
 def parse_unified_diff(diff_text: str) -> dict[str, list[tuple[int, int]]]:
@@ -41,28 +51,52 @@ def parse_unified_diff(diff_text: str) -> dict[str, list[tuple[int, int]]]:
 
 
 def run_git_diff(root: Path, base: str = "HEAD~1") -> str:
-    """Collect unified diff against `base` (falls back cleanly on single-commit repos)."""
-    for args in (
-        ["git", "diff", "--unified=0", base],
-        ["git", "diff", "--unified=0", "HEAD"],
-        ["git", "show", "--format=", "--unified=0", "HEAD"],
-    ):
+    """Collect unified diff against `base` safely (rejects flag injection, uses --relative)."""
+    ref = validate_git_ref(base)
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--relative", "--unified=0", ref, "--"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except OSError:
+        return ""
+
+    if proc.returncode == 0:
+        return proc.stdout
+
+    # Only fall back on default HEAD~1 when the repo has a single commit
+    if ref == "HEAD~1":
         try:
-            proc = subprocess.run(
-                args,
+            cnt = subprocess.run(
+                ["git", "rev-list", "--count", "HEAD"],
                 cwd=root,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
+                timeout=10,
                 check=False,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout
+            if cnt.returncode == 0 and cnt.stdout.strip() == "1":
+                show = subprocess.run(
+                    ["git", "show", "--relative", "--format=", "--unified=0", "HEAD", "--"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
+                return show.stdout if show.returncode == 0 else ""
         except OSError:
             return ""
-    return ""
+
+    raise ValueError(proc.stderr.strip() or f"Invalid git base ref: {ref}")
 
 
 def _overlaps(n_start: int, n_end: int, ranges: list[tuple[int, int]]) -> bool:

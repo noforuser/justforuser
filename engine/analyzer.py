@@ -174,6 +174,8 @@ class Analysis:
         n = self.graph.nodes.get(node_id)
         if n is None or not n.file or not n.line:
             return None
+        if n.kind == M.ENV or is_env_file(Path(n.file).name):
+            return None
         path = (self.root / n.file).resolve()
         if self.root not in path.parents or not path.is_file():
             return None
@@ -190,7 +192,7 @@ class Analysis:
         for node in d["nodes"]:
             node["dependents"] = self.dependents_count(node["id"])
         if with_snippets:
-            ids = [n.id for n in self.graph.nodes.values() if n.kind in (M.FUNC, M.ROUTE, M.TABLE, M.ENV)]
+            ids = [n.id for n in self.graph.nodes.values() if n.kind in (M.FUNC, M.ROUTE, M.TABLE)]
             d["snippets"] = {i: s for i in ids if (s := self.snippet(i))}
         return d
 

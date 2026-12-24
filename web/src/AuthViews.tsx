@@ -19,7 +19,8 @@ export function AuthGate({
   onAuthenticated: (user: UserProfile) => void;
 }) {
   const s = t(locale);
-  const [mode, setMode] = useState<"login" | "register">(status.has_users ? "login" : "register");
+  const allowRegister = !status.public_demo;
+  const [mode, setMode] = useState<"login" | "register">(status.has_users || !allowRegister ? "login" : "register");
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [identifier, setIdentifier] = useState("");
@@ -107,8 +108,8 @@ export function AuthGate({
           <span>justforuser</span>
         </div>
 
-        <h2>{status.has_users ? s.authWelcomeLogin : s.authWelcomeCreate}</h2>
-        <p className="muted auth-sub">{status.has_users ? s.authSubLogin : s.authSubCreate}</p>
+        <h2>{status.has_users || !allowRegister ? s.authWelcomeLogin : s.authWelcomeCreate}</h2>
+        <p className="muted auth-sub">{status.has_users || !allowRegister ? s.authSubLogin : s.authSubCreate}</p>
 
         {status.demo_login_enabled && (
           <div className="demo-access-box">
@@ -120,7 +121,7 @@ export function AuthGate({
           </div>
         )}
 
-        {status.has_users && (
+        {status.has_users && allowRegister && (
           <div className="subtabs compact auth-tabs">
             <button className={mode === "login" ? "on" : ""} onClick={() => { setMode("login"); setErr(null); }}>
               {s.tabSignIn}

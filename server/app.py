@@ -1,6 +1,7 @@
 """FastAPI server exposing analysis, authentication, OAuth2, PATs, and tamper-evident audit logs."""
 from __future__ import annotations
 
+import hmac
 import os
 import threading
 import urllib.parse
@@ -25,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env", override=False)
 WEB_DIST = REPO_ROOT / "web" / "dist"
 COOKIE_NAME = "jfu_session"
+OAUTH_STATE_COOKIE = "jfu_oauth_state"
 
 
 class ProjectSwitch(BaseModel):
@@ -135,13 +137,23 @@ def create_app(
             return None, "anonymous"
         raise HTTPException(401, "Authentication required")
 
-    def _set_session_cookie(resp: Response, token: str) -> None:
+    def _is_https(req: Request) -> bool:
+        return req.url.scheme == "https" or req.headers.get("x-forwarded-proto", "").lower() == "https"
+
+    def _external_base_url(req: Request) -> str:
+        base = str(req.base_url).rstrip("/")
+        if _is_https(req) and base.startswith("http://"):
+            base = "https://" + base[7:]
+        return base
+
+    def _set_session_cookie(resp: Response, token: str, req: Request) -> None:
         resp.set_cookie(
             key=COOKIE_NAME,
             value=token,
             max_age=SESSION_TTL_SECONDS,
             httponly=True,
             samesite="lax",
+            secure=_is_https(req),
             path="/",
         )
 
@@ -165,11 +177,13 @@ def create_app(
         if not demo_login_enabled:
             raise HTTPException(403, "Demo login is disabled")
         user, token = store.login_demo_guest(ip_address=_client_ip(req))
-        _set_session_cookie(resp, token)
+        _set_session_cookie(resp, token, req)
         return {"user": user.to_dict(), "token": token}
 
     @app.post("/api/auth/register")
     def auth_register(body: RegisterBody, req: Request, resp: Response) -> dict:
+        if is_public_demo:
+            raise HTTPException(403, "Public registration is disabled in demo mode")
         try:
             user, token = store.register_local(
                 email=body.email,
@@ -180,7 +194,7 @@ def create_app(
             )
         except ValueError as e:
             raise HTTPException(400, str(e))
-        _set_session_cookie(resp, token)
+        _set_session_cookie(resp, token, req)
         return {"user": user.to_dict(), "token": token}
 
     @app.post("/api/auth/login")
@@ -196,7 +210,7 @@ def create_app(
         except PermissionError as e:
             code = 429 if str(e) == "rate_limited" else 401
             raise HTTPException(code, str(e))
-        _set_session_cookie(resp, token)
+        _set_session_cookie(resp, token, req)
         return {"user": user.to_dict(), "token": token}
 
     @app.post("/api/auth/logout")
@@ -273,7 +287,7 @@ def create_app(
 
     @app.get("/api/auth/oauth/{provider}/start")
     def oauth_start(provider: str, req: Request) -> RedirectResponse:
-        base_url = str(req.base_url).rstrip("/")
+        base_url = _external_base_url(req)
         redirect_uri = f"{base_url}/api/auth/oauth/{provider}/callback"
         st = store.create_oauth_state(provider)
 
@@ -284,9 +298,8 @@ def create_app(
             params = urllib.parse.urlencode(
                 {"client_id": cid, "redirect_uri": redirect_uri, "scope": "read:user user:email", "state": st}
             )
-            return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}")
-
-        if provider == "google":
+            resp = RedirectResponse(f"https://github.com/login/oauth/authorize?{params}")
+        elif provider == "google":
             cid = _env_clean("GOOGLE_CLIENT_ID")
             if not cid:
                 raise HTTPException(400, "GOOGLE_CLIENT_ID not configured")
@@ -299,15 +312,29 @@ def create_app(
                     "state": st,
                 }
             )
-            return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+            resp = RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+        else:
+            raise HTTPException(404, "Unsupported OAuth provider")
 
-        raise HTTPException(404, "Unsupported OAuth provider")
+        resp.set_cookie(
+            key=OAUTH_STATE_COOKIE,
+            value=st,
+            max_age=600,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https(req),
+            path="/",
+        )
+        return resp
 
     @app.get("/api/auth/oauth/{provider}/callback")
     def oauth_callback(provider: str, code: str, state: str, req: Request) -> RedirectResponse:
+        cookie_state = req.cookies.get(OAUTH_STATE_COOKIE, "")
+        if not cookie_state or not hmac.compare_digest(cookie_state, state):
+            raise HTTPException(400, "OAuth state does not match browser session")
         if not store.consume_oauth_state(state, provider):
             raise HTTPException(400, "Invalid or expired OAuth state")
-        base_url = str(req.base_url).rstrip("/")
+        base_url = _external_base_url(req)
         redirect_uri = f"{base_url}/api/auth/oauth/{provider}/callback"
 
         with httpx.Client(timeout=15) as client:
@@ -327,18 +354,29 @@ def create_app(
                     raise HTTPException(400, "GitHub token exchange failed")
                 gh_headers = {"Authorization": f"Bearer {access}", "Accept": "application/vnd.github+json"}
                 prof = client.get("https://api.github.com/user", headers=gh_headers).json()
-                email = prof.get("email")
-                if not email:
-                    emails = client.get("https://api.github.com/user/emails", headers=gh_headers).json()
-                    primary = next((e["email"] for e in emails if e.get("primary")), None)
-                    email = primary or f"{prof['id']}@users.noreply.github.com"
-                _user, sess_tok = store.login_or_create_oauth(
-                    provider="github",
-                    sub=str(prof["id"]),
-                    email=email,
-                    username=prof.get("login", "ghuser"),
-                    ip_address=_client_ip(req),
+                emails = client.get("https://api.github.com/user/emails", headers=gh_headers).json()
+                verified_primary = next(
+                    (e["email"] for e in emails if isinstance(e, dict) and e.get("primary") and e.get("verified")),
+                    None,
                 )
+                verified_any = verified_primary or next(
+                    (e["email"] for e in emails if isinstance(e, dict) and e.get("verified")),
+                    None,
+                )
+                email = verified_any or f"{prof['id']}@users.noreply.github.com"
+                email_verified = bool(verified_any) or email.endswith("@users.noreply.github.com")
+                try:
+                    _user, sess_tok = store.login_or_create_oauth(
+                        provider="github",
+                        sub=str(prof["id"]),
+                        email=email,
+                        username=prof.get("login", "ghuser"),
+                        email_verified=email_verified,
+                        allow_first_user_admin=not is_public_demo,
+                        ip_address=_client_ip(req),
+                    )
+                except PermissionError as e:
+                    raise HTTPException(403, str(e))
             elif provider == "google":
                 tok_res = client.post(
                     "https://oauth2.googleapis.com/token",
@@ -357,18 +395,26 @@ def create_app(
                     "https://www.googleapis.com/oauth2/v3/userinfo",
                     headers={"Authorization": f"Bearer {access}"},
                 ).json()
-                _user, sess_tok = store.login_or_create_oauth(
-                    provider="google",
-                    sub=str(prof["sub"]),
-                    email=prof["email"],
-                    username=prof.get("name") or prof["email"].split("@")[0],
-                    ip_address=_client_ip(req),
-                )
+                if not prof.get("email_verified"):
+                    raise HTTPException(403, "Google account email is not verified")
+                try:
+                    _user, sess_tok = store.login_or_create_oauth(
+                        provider="google",
+                        sub=str(prof["sub"]),
+                        email=prof["email"],
+                        username=prof.get("name") or prof["email"].split("@")[0],
+                        email_verified=True,
+                        allow_first_user_admin=not is_public_demo,
+                        ip_address=_client_ip(req),
+                    )
+                except PermissionError as e:
+                    raise HTTPException(403, str(e))
             else:
                 raise HTTPException(404, "Unsupported OAuth provider")
 
         redirect = RedirectResponse(url="/", status_code=302)
-        _set_session_cookie(redirect, sess_tok)
+        redirect.delete_cookie(OAUTH_STATE_COOKIE, path="/")
+        _set_session_cookie(redirect, sess_tok, req)
         return redirect
 
     # ================================================================ ANALYSIS
@@ -492,7 +538,10 @@ def create_app(
         _auth: tuple[AuthUser | None, str] = Depends(require_user),
     ) -> dict:
         root_path = Path(str(state["root"]))
-        raw_diff = run_git_diff(root_path, base=base)
+        try:
+            raw_diff = run_git_diff(root_path, base=base)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         return analyze_diff(current(), raw_diff)
 
     @app.post("/api/whatif/move")
