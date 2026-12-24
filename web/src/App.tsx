@@ -383,6 +383,11 @@ export default function App() {
       .slice(0, 12);
   }, [data, query]);
 
+  const editorIssueCount = useMemo(
+    () => (data && !data.empty ? collectProjectDiagnostics(data, locale).length : 0),
+    [data, locale],
+  );
+
   const str = t(locale);
   const kindMeta = getKindMeta(locale);
   const layerMeta = getLayerMeta(locale, colors);
@@ -464,11 +469,6 @@ export default function App() {
     setEditorLine(line ?? 1);
     setView("editor");
   };
-
-  const editorIssueCount = useMemo(
-    () => (data && !data.empty ? collectProjectDiagnostics(data, locale).length : 0),
-    [data, locale],
-  );
 
   const openTwinPair = (a: string, b: string) => {
     const found = data.clones.findIndex((c) => (c.a === a && c.b === b) || (c.a === b && c.b === a));
