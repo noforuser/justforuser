@@ -141,6 +141,23 @@ export function IconFit(p: P) {
   );
 }
 
+export function IconImport(p: P) {
+  return (
+    <svg {...base} {...p}>
+      <path d="M8 10.5V2.5M4.8 5.5 8 2.3l3.2 3.2" />
+      <path d="M2.3 10.2v2.1c0 .8.6 1.4 1.4 1.4h8.6c.8 0 1.4-.6 1.4-1.4v-2.1" />
+    </svg>
+  );
+}
+
+export function IconClose(p: P) {
+  return (
+    <svg {...base} width={12} height={12} {...p}>
+      <path d="M4 4l8 8M12 4l-8 8" />
+    </svg>
+  );
+}
+
 export function IconChevron({ open, ...p }: P & { open?: boolean }) {
   return (
     <svg {...base} width={12} height={12} style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform 120ms" }} {...p}>

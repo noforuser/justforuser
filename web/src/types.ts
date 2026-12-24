@@ -49,6 +49,7 @@ export interface Preset {
 }
 
 export interface AnalysisData {
+  empty?: boolean;
   root: string;
   nodes: GNode[];
   edges: GEdge[];

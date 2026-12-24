@@ -70,17 +70,19 @@ def extract_zip_safely(zip_bytes: bytes, dest_dir: Path) -> int:
 
     extracted = 0
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
+        file_infos = [i for i in zf.infolist() if not i.is_dir()]
+        top_roots = {Path(i.filename).parts[0] for i in file_infos if len(Path(i.filename).parts) > 1}
+        has_root_files = any(len(Path(i.filename).parts) == 1 for i in file_infos)
+        strip_wrapper = (len(top_roots) == 1 and not has_root_files)
+
+        for info in file_infos:
             if extracted >= MAX_EXTRACTED_FILES:
                 break
             if info.file_size > 1_000_000:
                 continue
 
-            # Strip GitHub's top-level `<owner>-<repo>-<sha>/` folder prefix
             parts = Path(info.filename).parts
-            rel_parts = parts[1:] if len(parts) > 1 else parts
+            rel_parts = parts[1:] if (strip_wrapper and len(parts) > 1) else parts
             if not rel_parts:
                 continue
             if any(p in (".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__") for p in rel_parts):

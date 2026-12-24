@@ -136,15 +136,14 @@ def _wait_ready(base_url: str, thread: threading.Thread, timeout: float = 60.0) 
     raise RuntimeError("Embedded server did not become ready in time")
 
 
-def _initial_project(explicit: str | None) -> Path:
+def _initial_project(explicit: str | None) -> Path | None:
+    """Start completely blank ('ham') by default; only preload when --project is explicitly passed."""
     if explicit:
         path = Path(explicit).expanduser().resolve()
         if not path.is_dir():
             raise RuntimeError(f"Project directory not found: {explicit}")
         return path
-    from server.app import DEMO_SHOP
-
-    return DEMO_SHOP if DEMO_SHOP.is_dir() else Path.cwd()
+    return None
 
 
 def _tk_pick_folder() -> str | None:
@@ -310,6 +309,7 @@ def _run(args: argparse.Namespace, data_dir: Path, windowed: bool) -> None:
                         "version": about["version"],
                         "edition": about["edition"],
                         "license_bytes": len(about["license_text"]),
+                        "empty": bool(analysis.get("empty")),
                         "nodes": len(analysis["nodes"]),
                         "web_ui": _has_web_ui(),
                     }

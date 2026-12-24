@@ -6,7 +6,6 @@ ROOT = Path(SPECPATH).resolve()
 
 datas = [
     (str(ROOT / "web" / "dist"), "web/dist"),
-    (str(ROOT / "examples" / "demo-shop"), "examples/demo-shop"),
     (str(ROOT / "LICENSE"), "."),
     (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
 ]

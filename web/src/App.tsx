@@ -3,6 +3,7 @@ import { AboutModal, WelcomeBanner } from "./AboutModal";
 import { AuthGate, SecurityView } from "./AuthViews";
 import { ColorPanel } from "./ColorPanel";
 import { Graph } from "./Graph";
+import { EmptyWorkspaceHub, ImportModal } from "./ImportModal";
 import { DiffShieldPanel, WhatIfSandboxPanel } from "./RefactorView";
 import {
   applyCategoryCssVars,
@@ -25,9 +26,11 @@ import {
   BrandMark,
   IconAudit,
   IconChevron,
+  IconClose,
   IconCode,
   IconFolder,
   IconGlobe,
+  IconImport,
   IconInfo,
   IconLock,
   IconMap,
@@ -110,9 +113,7 @@ export default function App() {
 
   const [query, setQuery] = useState("");
   const [simFilter, setSimFilter] = useState<string>("all");
-  const [projectMenu, setProjectMenu] = useState(false);
-  const [customPath, setCustomPath] = useState("");
-  const [githubUrl, setGithubUrl] = useState("");
+  const [importOpen, setImportOpen] = useState(false);
   const [projectErr, setProjectErr] = useState<string | null>(null);
   const [snippetCache, setSnippetCache] = useState<Record<string, Snippet>>(window.__JFU_DATA__?.snippets ?? {});
 
@@ -135,7 +136,7 @@ export default function App() {
   const closeColorPanel = useCallback(() => setColorPanel(null), []);
   const closeAbout = useCallback(() => setAboutOpen(false), []);
   const openColorPanel = (focus: CategoryColorKey | null) => {
-    setProjectMenu(false);
+    setImportOpen(false);
     setColorPanel({ focus });
   };
 
@@ -224,15 +225,15 @@ export default function App() {
     setView("map");
   };
 
-  const scanGithubRepo = async () => {
-    if (!githubUrl.trim()) return;
+  const scanGithubRepo = async (repoUrl: string) => {
+    if (!repoUrl.trim()) return;
     setLoading(true);
     setProjectErr(null);
     try {
       const r = await fetch("/api/github-scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo: githubUrl.trim() }),
+        body: JSON.stringify({ repo: repoUrl.trim() }),
       });
       if (!r.ok) {
         const msg = await r.json().catch(() => ({ detail: r.statusText }));
@@ -240,8 +241,8 @@ export default function App() {
       }
       setSelected(null);
       setActiveCloneIdx(0);
-      setProjectMenu(false);
-      setGithubUrl("");
+      setImportOpen(false);
+      setView("map");
       await loadAnalysis(false);
     } catch (e) {
       setProjectErr(e instanceof Error ? e.message : String(e));
@@ -266,7 +267,53 @@ export default function App() {
       }
       setSelected(null);
       setActiveCloneIdx(0);
-      setProjectMenu(false);
+      setImportOpen(false);
+      setView("map");
+      await loadAnalysis(false);
+    } catch (e) {
+      setProjectErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const importZipFile = async (file: File) => {
+    setLoading(true);
+    setProjectErr(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const r = await fetch("/api/import-zip", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/zip",
+          "X-Filename": encodeURIComponent(file.name),
+        },
+        body: buf,
+      });
+      if (!r.ok) {
+        const msg = await r.json().catch(() => ({ detail: r.statusText }));
+        throw new Error(msg.detail ?? "ZIP import failed");
+      }
+      setSelected(null);
+      setActiveCloneIdx(0);
+      setImportOpen(false);
+      setView("map");
+      await loadAnalysis(false);
+    } catch (e) {
+      setProjectErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const closeProject = async () => {
+    setLoading(true);
+    setProjectErr(null);
+    try {
+      await fetch("/api/project/close", { method: "POST" });
+      setSelected(null);
+      setActiveCloneIdx(0);
+      setView("map");
       await loadAnalysis(false);
     } catch (e) {
       setProjectErr(e instanceof Error ? e.message : String(e));
@@ -378,8 +425,22 @@ export default function App() {
     );
   }
 
+  const isEmpty = Boolean(data.empty) || !data.root;
   const node = (id: string) => idx.nodes.get(id);
   const rootName = data.root.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? data.root;
+
+  const importProps = {
+    locale,
+    isDesktop,
+    publicDemo: Boolean(authStatus?.public_demo),
+    loading,
+    error: projectErr,
+    presets: data.presets,
+    onBrowseFolder: browseFolder,
+    onImportZip: importZipFile,
+    onImportPath: switchProject,
+    onImportGithub: scanGithubRepo,
+  };
 
   const selectNode = (id: string | null, switchToMap = false) => {
     setSelected(id);
@@ -413,94 +474,86 @@ export default function App() {
             <span className="brand-name">justforuser</span>
           </div>
 
-          <div className="project-Readout">
+          {isLive && (
             <button
-              className="project-trigger"
+              type="button"
+              className="import-cta-btn"
               onClick={() => {
-                if (!isLive) return;
                 setColorPanel(null);
-                setProjectMenu((v) => !v);
+                setProjectErr(null);
+                setImportOpen(true);
               }}
-              title={data.root}
+              disabled={loading}
             >
-              <IconFolder />
-              <span className="project-name">{rootName}</span>
-              {isLive && <span className="caret">▾</span>}
+              <IconImport />
+              <span>{str.importProjectBtn}</span>
             </button>
+          )}
 
-            {projectMenu && isLive && (
-              <div className="project-popover">
-                <div className="pop-title">
-                  {locale === "tr" ? "GitHub Linki Yapıştır → Anında Tara" : "Paste Public GitHub URL → Instant Scan"}
-                </div>
-                <div className="custom-path-row" style={{ marginBottom: 12 }}>
-                  <input
-                    placeholder="https://github.com/owner/repo"
-                    value={githubUrl}
-                    onChange={(e) => setGithubUrl(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && scanGithubRepo()}
-                  />
-                  <button className="btn-primary" onClick={scanGithubRepo} disabled={loading}>
-                    {loading ? "…" : locale === "tr" ? "Tara" : "Scan"}
-                  </button>
-                </div>
-
-                <div className="pop-title">{str.switchFolderTitle}</div>
-                {isDesktop && !authStatus?.public_demo && (
-                  <button className="btn-primary browse-btn" onClick={browseFolder} disabled={loading}>
-                    <IconFolder />
-                    <span>{str.browseFolder}</span>
-                  </button>
-                )}
-                {data.presets && data.presets.length > 0 && (
-                  <div className="preset-list">
-                    {data.presets.map((p) => (
-                      <button key={p.path} className="preset-btn" onClick={() => switchProject(p.path)}>
-                        <span>{p.label}</span>
-                        <span className="mono muted">{p.path}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {authStatus?.public_demo ? (
-                  <div className="muted small" style={{ paddingTop: 4 }}>{str.demoSandboxNote}</div>
-                ) : (
-                  <div className="custom-path-row">
-                    <input
-                      placeholder={str.folderPlaceholder}
-                      value={customPath}
-                      onChange={(e) => setCustomPath(e.target.value)}
-                      onKeyDown={(e) => e.key === "Enter" && switchProject(customPath)}
-                    />
-                    <button className="btn-primary" onClick={() => switchProject(customPath)}>
-                      {str.openBtn}
-                    </button>
-                  </div>
-                )}
-                {projectErr && <div className="pop-err">{projectErr}</div>}
-              </div>
-            )}
-          </div>
+          {!isEmpty && (
+            <div className="active-project-chip" title={data.root}>
+              <button
+                type="button"
+                className="active-project-main"
+                onClick={() => {
+                  if (!isLive) return;
+                  setColorPanel(null);
+                  setProjectErr(null);
+                  setImportOpen(true);
+                }}
+              >
+                <IconFolder />
+                <span className="project-name">{rootName}</span>
+              </button>
+              {isLive && !authStatus?.public_demo && (
+                <button
+                  type="button"
+                  className="active-project-close"
+                  onClick={() => void closeProject()}
+                  title={str.closeProjectBtn}
+                  aria-label={str.closeProjectBtn}
+                >
+                  <IconClose />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <nav className="main-tabs">
-          <button className={view === "map" ? "nav-tab active" : "nav-tab"} onClick={() => setView("map")}>
+          <button
+            className={view === "map" ? "nav-tab active" : "nav-tab"}
+            onClick={() => setView("map")}
+            disabled={isEmpty}
+          >
             <IconMap />
             <span>{str.navMap}</span>
           </button>
-          <button className={view === "simulator" ? "nav-tab active" : "nav-tab"} onClick={() => setView("simulator")}>
+          <button
+            className={view === "simulator" ? "nav-tab active" : "nav-tab"}
+            onClick={() => setView("simulator")}
+            disabled={isEmpty}
+          >
             <IconWave />
             <span>{str.navSimulator}</span>
           </button>
-          <button className={view === "twins" ? "nav-tab active" : "nav-tab"} onClick={() => setView("twins")}>
+          <button
+            className={view === "twins" ? "nav-tab active" : "nav-tab"}
+            onClick={() => setView("twins")}
+            disabled={isEmpty}
+          >
             <IconTwins />
             <span>{str.navTwins}</span>
-            {data.clones.length > 0 && <span className="tab-count alert">{data.clones.length}</span>}
+            {!isEmpty && data.clones.length > 0 && <span className="tab-count alert">{data.clones.length}</span>}
           </button>
-          <button className={view === "audit" ? "nav-tab active" : "nav-tab"} onClick={() => setView("audit")}>
+          <button
+            className={view === "audit" ? "nav-tab active" : "nav-tab"}
+            onClick={() => setView("audit")}
+            disabled={isEmpty}
+          >
             <IconAudit />
             <span>{str.navAudit}</span>
-            {data.warnings.length > 0 && <span className="tab-count">{data.warnings.length}</span>}
+            {!isEmpty && data.warnings.length > 0 && <span className="tab-count">{data.warnings.length}</span>}
           </button>
           {isLive && authStatus?.user && authStatus.user.role !== "demo" && (
             <button className={view === "security" ? "nav-tab active" : "nav-tab"} onClick={() => setView("security")}>
@@ -528,7 +581,7 @@ export default function App() {
               <option value="auto">Auto ({locale.toUpperCase()})</option>
             </select>
           </div>
-          {isLive && (
+          {isLive && !isEmpty && (
             <button className="btn-ghost" onClick={() => loadAnalysis(true)} disabled={loading}>
               <IconRefresh />
               <span className="btn-label">{loading ? str.scanning : str.rescan}</span>
@@ -567,8 +620,11 @@ export default function App() {
         </div>
       </header>
 
+      {/* ======================== CLEAN BLANK-SLATE WORKSPACE ======================== */}
+      {isEmpty && view !== "security" && <EmptyWorkspaceHub {...importProps} />}
+
       {/* ======================== VIEW 1: MAP ======================== */}
-      {view === "map" && (
+      {!isEmpty && view === "map" && (
         <div className="workspace-map">
           <aside className="sidebar-left">
             <div className="search-box">
@@ -820,7 +876,7 @@ export default function App() {
       )}
 
       {/* ======================== VIEW 2: SIMULATOR ======================== */}
-      {view === "simulator" && (
+      {!isEmpty && view === "simulator" && (
         <SimulatorView
           colors={colors}
           locale={locale}
@@ -837,7 +893,7 @@ export default function App() {
       )}
 
       {/* ======================== VIEW 3: TWINS STUDIO ======================== */}
-      {view === "twins" && (
+      {!isEmpty && view === "twins" && (
         <TwinsStudioView
           colors={colors}
           locale={locale}
@@ -851,7 +907,7 @@ export default function App() {
       )}
 
       {/* ======================== VIEW 4: AUDIT REPORT ======================== */}
-      {view === "audit" && (
+      {!isEmpty && view === "audit" && (
         <AuditReportView
           colors={colors}
           locale={locale}
@@ -872,6 +928,7 @@ export default function App() {
           onLogout={handleLogout}
         />
       )}
+      {importOpen && <ImportModal {...importProps} onClose={() => setImportOpen(false)} />}
       {overlays}
     </div>
   );

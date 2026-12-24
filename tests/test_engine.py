@@ -674,5 +674,34 @@ def test_about_license_and_desktop_endpoints(tmp_path: Path):
     assert picked.status_code == 200
     assert Path(picked.json()["path"]).resolve() == ROOT.resolve()
 
-    # 3. Desktop launcher headless smoke check
+    # 3. Desktop launcher headless smoke check (blank-slate default + explicit --project)
+    assert desktop_main(["--headless-smoke"]) == 0
     assert desktop_main(["--headless-smoke", "--project", str(DEMO)]) == 0
+
+    # 4. Blank-slate ("ham") workspace, ZIP import, and project close
+    import io
+    import zipfile
+
+    raw_app = create_app(None, db_path=tmp_path / "raw_desk.db", require_auth=False, desktop_mode=True)
+    rc = TestClient(raw_app)
+    initial = rc.get("/api/analysis").json()
+    assert initial["empty"] is True
+    assert initial["nodes"] == []
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("backend/api.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/ping')\ndef ping():\n    return {'ok': True}\n")
+        zf.writestr("frontend/client.ts", "export async function checkPing() { return fetch('/api/ping'); }\n")
+
+    up = rc.post(
+        "/api/import-zip",
+        content=zbuf.getvalue(),
+        headers={"Content-Type": "application/zip", "X-Filename": "sample-portal.zip"},
+    )
+    assert up.status_code == 200
+    loaded = rc.get("/api/analysis").json()
+    assert loaded["empty"] is False
+    assert any(n["id"] == "route:GET /api/ping" for n in loaded["nodes"])
+
+    assert rc.post("/api/project/close").status_code == 200
+    assert rc.get("/api/analysis").json()["empty"] is True

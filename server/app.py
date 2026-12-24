@@ -22,7 +22,7 @@ from engine.analyzer import Analysis
 from engine.cache import AnalysisCache, SessionProjects
 from engine.diff_shield import analyze_diff, run_git_diff
 from engine.whatif import simulate_merge_twins, simulate_move
-from server.github_scanner import fetch_github_repo
+from server.github_scanner import MAX_ZIP_BYTES, extract_zip_safely, fetch_github_repo
 from server.security import SESSION_TTL_SECONDS, AuthUser, SecurityStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -146,14 +146,14 @@ def _oauth_configured() -> dict[str, bool]:
 
 
 def create_app(
-    project: str | Path,
+    project: str | Path | None = None,
     *,
     db_path: Path | None = None,
     require_auth: bool = True,
     public_demo: bool | None = None,
     desktop_mode: bool = False,
 ) -> FastAPI:
-    initial_root = Path(project).resolve()
+    initial_root = Path(project).resolve() if project is not None else None
     is_desktop = desktop_mode or os.getenv("JFU_DESKTOP", "") == "1"
     dialog_lock = threading.Lock()
     is_public_demo = (
@@ -163,15 +163,16 @@ def create_app(
     )
     demo_login_enabled = is_public_demo or os.getenv("JFU_DEMO_LOGIN", "1").lower() in ("1", "true", "yes")
     allowed_demo_roots = {
-        initial_root,
         REPO_ROOT.resolve(),
         DEMO_SHOP.resolve(),
     }
+    if initial_root is not None:
+        allowed_demo_roots.add(initial_root)
     store = SecurityStore(db_path=db_path)
     analysis_cache = AnalysisCache(max_entries=16)
     session_projects = SessionProjects(default_root=initial_root, max_sessions=256)
-    # Warm initial root once
-    analysis_cache.get(initial_root)
+    if initial_root is not None:
+        analysis_cache.get(initial_root)
     lock = threading.Lock()
 
     app = FastAPI(title="justforuser", version=APP_VERSION)
@@ -191,11 +192,14 @@ def create_app(
             return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
         return f"anon:{_client_ip(req)}"
 
-    def _active_root(req: Request) -> Path:
+    def _active_root(req: Request) -> Path | None:
         return session_projects.get_root(_session_key(req))
 
     def current(req: Request, *, force: bool = False) -> Analysis:
-        return analysis_cache.get(_active_root(req), force=force)
+        active = _active_root(req)
+        if active is None:
+            raise HTTPException(400, "No project imported yet")
+        return analysis_cache.get(active, force=force)
 
     def get_optional_user(req: Request) -> tuple[AuthUser, str] | None:
         return store.authenticate_token(_extract_token(req))
@@ -525,19 +529,97 @@ def create_app(
 
     @app.get("/api/analysis")
     def get_analysis(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
-        data = current(req).to_dict(with_snippets=True)
         presets = []
-        if DEMO_SHOP.is_dir():
-            presets.append({"label": "demo-shop", "path": str(DEMO_SHOP)})
-        if not IS_FROZEN:
-            presets.append({"label": "justforuser", "path": str(REPO_ROOT)})
+        if not is_desktop:
+            if DEMO_SHOP.is_dir():
+                presets.append({"label": "demo-shop", "path": str(DEMO_SHOP)})
+            if not IS_FROZEN:
+                presets.append({"label": "justforuser", "path": str(REPO_ROOT)})
+        active = _active_root(req)
+        if active is None:
+            return {
+                "empty": True,
+                "root": "",
+                "nodes": [],
+                "edges": [],
+                "clones": [],
+                "warnings": [],
+                "stats": {"nodes": {}, "edges": 0, "clones": {}, "warnings": {}},
+                "coverage": {},
+                "hotspots": [],
+                "snippets": {},
+                "presets": presets,
+            }
+        data = analysis_cache.get(active).to_dict(with_snippets=True)
+        data["empty"] = False
         data["presets"] = presets
         return data
+
+    @app.post("/api/project/close")
+    def close_project(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        user, ctype = auth
+        session_projects.clear_root(_session_key(req))
+        store.log_event(
+            "project.closed",
+            user_id=user.id if user else None,
+            actor=user.username if user else "anonymous",
+            client_type=ctype,
+            ip_address=_client_ip(req),
+            meta={},
+        )
+        return {"empty": True}
+
+    @app.post("/api/import-zip")
+    async def import_zip_archive(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
+        import re as _re
+        import zipfile as _zf
+
+        user, ctype = auth
+        if is_public_demo:
+            raise HTTPException(403, "ZIP upload is disabled in public demo mode")
+        raw_bytes = await req.body()
+        if not raw_bytes:
+            raise HTTPException(400, "Uploaded ZIP archive is empty")
+        if len(raw_bytes) > MAX_ZIP_BYTES:
+            raise HTTPException(400, "ZIP archive exceeds 25 MB limit")
+        raw_name = urllib.parse.unquote(req.headers.get("x-filename", "imported-project.zip"))
+        stem = Path(raw_name).stem or "imported-project"
+        safe_slug = _re.sub(r"[^A-Za-z0-9_.-]+", "-", stem).strip("-.")[:64] or "imported-project"
+        base_dir = (Path.home() / ".justforuser" / "imported_projects").resolve()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        dest = (base_dir / safe_slug).resolve()
+        if not dest.is_relative_to(base_dir):
+            raise HTTPException(400, "Invalid archive name")
+
+        try:
+            with analysis_cache.lock_for(dest):
+                count = extract_zip_safely(raw_bytes, dest)
+        except (_zf.BadZipFile, ValueError) as e:
+            raise HTTPException(400, f"Invalid ZIP archive: {e}")
+
+        if count == 0:
+            raise HTTPException(400, "No supported source files (.py, .ts, .js, .java, .go, .sql, .prisma, .env) found in ZIP")
+
+        analyzed = analysis_cache.get(dest, force=True)
+        with lock:
+            allowed_demo_roots.add(dest)
+        session_projects.set_root(_session_key(req), dest)
+        store.log_event(
+            "project.imported_zip",
+            user_id=user.id if user else None,
+            actor=user.username if user else "anonymous",
+            client_type=ctype,
+            ip_address=_client_ip(req),
+            meta={"project": safe_slug, "files": count},
+        )
+        return {"project": safe_slug, "root": str(dest), "stats": analyzed.stats()}
 
     @app.post("/api/rescan")
     def rescan(req: Request, auth: tuple[AuthUser | None, str] = Depends(require_user)) -> dict:
         user, ctype = auth
         active = _active_root(req)
+        if active is None:
+            raise HTTPException(400, "No project imported yet")
         fresh = current(req, force=True)
         store.log_event(
             "scan.rescan",
@@ -645,6 +727,8 @@ def create_app(
         _auth: tuple[AuthUser | None, str] = Depends(require_user),
     ) -> dict:
         root_path = _active_root(req)
+        if root_path is None:
+            raise HTTPException(400, "No project imported yet")
         try:
             raw_diff = run_git_diff(root_path, base=base)
         except ValueError as e:

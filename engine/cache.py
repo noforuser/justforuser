@@ -98,26 +98,29 @@ class AnalysisCache:
 
 
 class SessionProjects:
-    """Bounded LRU mapping session identifiers to their active project root."""
+    """Bounded LRU mapping session identifiers to their active project root (or None when empty)."""
 
-    def __init__(self, default_root: Path, max_sessions: int = 256) -> None:
-        self.default_root = default_root.resolve()
+    def __init__(self, default_root: Path | None = None, max_sessions: int = 256) -> None:
+        self.default_root = default_root.resolve() if default_root is not None else None
         self.max_sessions = max(8, max_sessions)
         self._lock = threading.Lock()
-        self._map: OrderedDict[str, Path] = OrderedDict()
+        self._map: OrderedDict[str, Path | None] = OrderedDict()
 
-    def get_root(self, session_key: str) -> Path:
+    def get_root(self, session_key: str) -> Path | None:
         with self._lock:
-            found = self._map.get(session_key)
-            if found is not None:
+            if session_key in self._map:
+                found = self._map[session_key]
                 self._map.move_to_end(session_key)
                 return found
             return self.default_root
 
-    def set_root(self, session_key: str, root: Path) -> None:
-        resolved = root.resolve()
+    def set_root(self, session_key: str, root: Path | None) -> None:
+        resolved = root.resolve() if root is not None else None
         with self._lock:
             self._map[session_key] = resolved
             self._map.move_to_end(session_key)
             while len(self._map) > self.max_sessions:
                 self._map.popitem(last=False)
+
+    def clear_root(self, session_key: str) -> None:
+        self.set_root(session_key, None)

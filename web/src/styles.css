@@ -2491,6 +2491,220 @@ code,
   color: var(--text);
 }
 
+/* ======================== IMPORT BUTTON, EMPTY HUB & IMPORT MODAL ======================== */
+
+.import-cta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  background: var(--teal);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #061311;
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+  transition: filter 120ms ease, transform 80ms ease;
+}
+
+.import-cta-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.import-cta-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.active-project-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  max-width: 220px;
+}
+
+.active-project-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.active-project-main:hover {
+  background: var(--bg-hover);
+}
+
+.active-project-close {
+  display: grid;
+  place-items: center;
+  padding: 4px 7px;
+  border-left: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.active-project-close:hover {
+  background: rgba(229, 83, 75, 0.16);
+  color: #fca5a5;
+}
+
+.nav-tab:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.empty-hub-wrap {
+  display: grid;
+  place-items: center;
+  height: calc(100vh - 48px);
+  padding: 24px;
+  overflow-y: auto;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(47, 179, 159, 0.08), transparent 52%),
+    var(--bg-canvas);
+}
+
+.empty-hub-card {
+  width: min(640px, 100%);
+  padding: 26px 28px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+}
+
+.empty-hub-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.empty-hub-logo {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--teal);
+}
+
+.empty-hub-head h2 {
+  margin: 3px 0 6px;
+  font-size: 20px;
+  letter-spacing: -0.015em;
+}
+
+.empty-hub-head p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.import-modal {
+  width: min(580px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 20px 22px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.import-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.import-modal-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.import-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.import-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.import-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease, transform 80ms ease;
+}
+
+.import-card:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--text-secondary);
+}
+
+.import-card.primary {
+  border-color: rgba(47, 179, 159, 0.55);
+  background: linear-gradient(180deg, rgba(47, 179, 159, 0.12), rgba(21, 24, 30, 0.95));
+}
+
+.import-card.primary:hover:not(:disabled) {
+  border-color: var(--teal);
+}
+
+.import-card-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--teal);
+}
+
+.import-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.import-card-text b {
+  font-size: 13px;
+}
+
+.import-card-text span {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.import-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 /* Keep the topbar on one line down to the desktop window's 1024px minimum */
 @media (max-width: 1500px) {
   .topbar-right .btn-label {
