@@ -192,8 +192,9 @@ class Analysis:
         if self.root not in path.parents or not path.is_file():
             return None
         lines = read_text(path).splitlines()
+        default_span = 25 if n.kind == M.FILE else 15
         start = max(1, n.line - context)
-        end = min(len(lines), (n.end_line or n.line + 15) + context)
+        end = min(len(lines), (n.end_line or n.line + default_span) + context)
         return {"file": n.file, "start": start, "end": end, "code": "\n".join(lines[start - 1:end])}
 
     def to_dict(self, with_snippets: bool = False) -> dict[str, Any]:
@@ -205,7 +206,11 @@ class Analysis:
         for node in d["nodes"]:
             node["dependents"] = self.dependents_count(node["id"])
         if with_snippets:
-            ids = [n.id for n in self.graph.nodes.values() if n.kind in (M.FUNC, M.ROUTE, M.TABLE)]
+            ids = [
+                n.id
+                for n in self.graph.nodes.values()
+                if n.kind in (M.FUNC, M.ROUTE, M.TABLE, M.COLUMN, M.FILE)
+            ]
             d["snippets"] = {i: s for i in ids if (s := self.snippet(i))}
         return d
 

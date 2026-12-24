@@ -42,6 +42,7 @@ import {
   IconWave,
 } from "./Icons";
 import { buildIndex, computeImpact, type GraphIndex } from "./impact";
+import { diagnoseWaveFailure } from "./waveDiagnostics";
 import type {
   AnalysisData,
   AuthStatus,
@@ -887,6 +888,8 @@ export default function App() {
           selected={selected}
           simFilter={simFilter}
           setSimFilter={setSimFilter}
+          snippets={snippetCache}
+          ensureSnippet={ensureSnippet}
           onSelect={(id) => setSelected(id)}
           onOpenInMap={(id) => selectNode(id, true)}
           onOpenTwin={openTwinPair}
@@ -1205,6 +1208,7 @@ function InspectorPanel({
                     {items.map((a) => {
                       const an = node(a.id);
                       const fn = node(a.from);
+                      const diag = diagnoseWaveFailure(locale, impact, a, target, node, undefined);
                       return (
                         <div key={a.id} className="chain-card" onClick={() => onSelect(a.id)}>
                           <div className="cc-top">
@@ -1212,6 +1216,7 @@ function InspectorPanel({
                               {a.depth}
                               {s.stepSuffix}
                             </span>
+                            <span className="err-code-pill">{diag.errorCode}</span>
                             <b>{an?.label}</b>
                             {an?.file && an.kind !== "file" && (
                               <span className="mono muted">
@@ -1245,6 +1250,8 @@ function SimulatorView({
   selected,
   simFilter,
   setSimFilter,
+  snippets,
+  ensureSnippet,
   onSelect,
   onOpenInMap,
   onOpenTwin,
@@ -1257,14 +1264,22 @@ function SimulatorView({
   selected: string | null;
   simFilter: string;
   setSimFilter: (f: string) => void;
+  snippets: Record<string, Snippet>;
+  ensureSnippet: (id: string) => Promise<void>;
   onSelect: (id: string) => void;
   onOpenInMap: (id: string) => void;
   onOpenTwin: (a: string, b: string) => void;
 }) {
   const [subMode, setSubMode] = useState<"waves" | "whatif" | "diff">("waves");
+  const [inspectedWaveId, setInspectedWaveId] = useState<string | null>(null);
+  const [showFileImports, setShowFileImports] = useState<boolean>(false);
+  const [codeTab, setCodeTab] = useState<"affected" | "target">("affected");
+
+  const tr = locale === "tr";
   const s = t(locale);
   const kindMeta = getKindMeta(locale);
   const layerMeta = getLayerMeta(locale, colors);
+  const nodeOf = useCallback((id: string) => idx.nodes.get(id), [idx]);
 
   const candidates = useMemo(() => {
     return data.nodes
@@ -1276,15 +1291,63 @@ function SimulatorView({
   const impact = useMemo(() => (activeId ? computeImpact(data, idx, activeId) : null), [data, idx, activeId]);
   const target = activeId ? idx.nodes.get(activeId) : undefined;
 
+  // Hide redundant module-level `file` import cards when a specific symbol inside that same file is already in the chain
+  const filteredAffected = useMemo(() => {
+    if (!impact) return [];
+    if (showFileImports) return impact.affected;
+    const filesWithSymbolHit = new Set<string>();
+    for (const a of impact.affected) {
+      const n = idx.nodes.get(a.id);
+      if (n && n.kind !== "file" && n.file) {
+        filesWithSymbolHit.add(n.file);
+      }
+    }
+    return impact.affected.filter((a) => {
+      const n = idx.nodes.get(a.id);
+      if (n?.kind === "file" && n.file && filesWithSymbolHit.has(n.file)) return false;
+      return true;
+    });
+  }, [impact, idx, showFileImports]);
+
+  const hiddenImportCount = (impact?.affected.length ?? 0) - filteredAffected.length;
+
   const waves = useMemo(() => {
     const map = new Map<number, NonNullable<typeof impact>["affected"]>();
-    if (!impact) return map;
-    for (const a of impact.affected) {
+    for (const a of filteredAffected) {
       if (!map.has(a.depth)) map.set(a.depth, []);
       map.get(a.depth)!.push(a);
     }
     return map;
-  }, [impact]);
+  }, [filteredAffected]);
+
+  const activeAffected = useMemo(() => {
+    if (!filteredAffected.length) return null;
+    return filteredAffected.find((a) => a.id === inspectedWaveId) ?? filteredAffected[0];
+  }, [filteredAffected, inspectedWaveId]);
+
+  useEffect(() => {
+    if (activeId) void ensureSnippet(activeId);
+  }, [activeId, ensureSnippet]);
+
+  useEffect(() => {
+    if (activeAffected) void ensureSnippet(activeAffected.id);
+  }, [activeAffected, ensureSnippet]);
+
+  const activeDiag = useMemo(() => {
+    if (!impact || !target || !activeAffected) return null;
+    return diagnoseWaveFailure(locale, impact, activeAffected, target, nodeOf, snippets[activeAffected.id]);
+  }, [locale, impact, activeAffected, target, nodeOf, snippets]);
+
+  const waveSubtitle = (depth: number) => {
+    if (tr) {
+      if (depth === 1) return "Doğrudan Bağımlı (İlk Kırılanlar)";
+      if (depth === 2) return "Sözleşme / API Yayılımı";
+      return "Dolaylı Üst Katman Etkisi";
+    }
+    if (depth === 1) return "Direct Dependents (First Break)";
+    if (depth === 2) return "Contract / API Propagation";
+    return "Downstream Ripple Effect";
+  };
 
   return (
     <div className="sim-outer">
@@ -1391,39 +1454,239 @@ function SimulatorView({
               </div>
             )}
 
-            <div className="waves-title">{s.wavesTitle}</div>
+            <div className="waves-toolbar">
+              <div>
+                <div className="waves-title" style={{ marginBottom: 2 }}>{s.wavesTitle}</div>
+                <p className="small muted" style={{ margin: 0 }}>
+                  {tr
+                    ? "Herhangi bir dalga kartına tıklayarak sağdaki/alttaki panelde olası hata kodunu, kırılma zincirini ve gerçek kod satırını inceleyin."
+                    : "Click any wave card to inspect its predicted error code, causal chain, and highlighted source code."}
+                </p>
+              </div>
+              {(hiddenImportCount > 0 || showFileImports) && (
+                <label className="wave-toggle-chk">
+                  <input
+                    type="checkbox"
+                    checked={showFileImports}
+                    onChange={(e) => setShowFileImports(e.target.checked)}
+                  />
+                  <span>
+                    {tr
+                      ? `Dosya düzeyi import satırlarını da göster (${hiddenImportCount || "açık"})`
+                      : `Also show file-level imports (${hiddenImportCount || "on"})`}
+                  </span>
+                </label>
+              )}
+            </div>
+
             {waves.size === 0 ? (
               <div className="empty-note">{s.noDependents}</div>
             ) : (
-              <div className="waves-columns">
-                {[...waves.entries()].map(([depth, items]) => (
-                  <div key={depth} className="wave-col">
-                    <div className="wave-col-head">
-                      <span>{s.waveLabel(depth)}</span>
-                      <span className="muted">{s.componentsCount(items.length)}</span>
-                    </div>
-                    {items.map((a) => {
-                      const an = idx.nodes.get(a.id);
-                      const fn = idx.nodes.get(a.from);
-                      const lm = (layerMeta as Record<string, { short: string }>)[an?.layer ?? ""];
-                      return (
-                        <div key={a.id} className="wave-card" onClick={() => onSelect(a.id)}>
-                          <div className="wc-layer">
-                            <LayerDot colors={colors} layer={an?.layer ?? null} kind={an?.kind} />
-                            <span>{lm?.short ?? an?.kind}</span>
-                          </div>
-                          <div className="wc-title">{an?.label}</div>
-                          {an?.file && (
-                            <div className="mono muted">
-                              {an.file}:{an.line}
-                            </div>
-                          )}
-                          <p>{explainEdge(locale, a, target.label, fn, an)}</p>
+              <div className="sim-waves-and-diag">
+                <div className="waves-columns">
+                  {[...waves.entries()].map(([depth, items]) => (
+                    <div key={depth} className="wave-col">
+                      <div className="wave-col-head">
+                        <div>
+                          <span>{s.waveLabel(depth)}</span>
+                          <div className="wave-col-sub muted">{waveSubtitle(depth)}</div>
                         </div>
-                      );
-                    })}
+                        <span className="muted">{s.componentsCount(items.length)}</span>
+                      </div>
+                      {items.map((a) => {
+                        const an = idx.nodes.get(a.id);
+                        const lm = (layerMeta as Record<string, { short: string }>)[an?.layer ?? ""];
+                        const cardDiag = diagnoseWaveFailure(locale, impact, a, target, nodeOf, snippets[a.id]);
+                        const isInspected = activeAffected?.id === a.id;
+                        return (
+                          <div
+                            key={a.id}
+                            className={isInspected ? "wave-card active-diag" : "wave-card"}
+                            onClick={() => {
+                              setInspectedWaveId(a.id);
+                              setCodeTab("affected");
+                            }}
+                          >
+                            <div className="wc-toprow">
+                              <div className="wc-layer">
+                                <LayerDot colors={colors} layer={an?.layer ?? null} kind={an?.kind} />
+                                <span>{lm?.short ?? an?.kind}</span>
+                                <span className="kind-code">{kindMeta[an?.kind ?? ""]?.badge ?? an?.kind}</span>
+                              </div>
+                              <span className="err-code-pill">{cardDiag.errorCode}</span>
+                            </div>
+                            <div className="wc-title">{an?.label}</div>
+                            {an?.file && (
+                              <div className="mono muted">
+                                {an.file}:{cardDiag.focusLine ?? an.line}
+                              </div>
+                            )}
+                            <div className="wc-chain mono">
+                              {cardDiag.chain.map((cn, ci) => (
+                                <span key={cn.id}>
+                                  {ci > 0 && " → "}
+                                  <strong className={ci === cardDiag.chain.length - 1 ? "wc-chain-end" : ""}>
+                                    {cn.label}
+                                  </strong>
+                                </span>
+                              ))}
+                            </div>
+                            <div className="wc-headline">{cardDiag.headline}</div>
+                            <p>{cardDiag.whatHappens}</p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+
+                {activeAffected && activeDiag && (
+                  <div className="wave-diag-panel">
+                    <div className="wd-header">
+                      <div>
+                        <span className="eyebrow">
+                          {tr ? "SEÇİLİ KIRILMA NOKTASI & HATA TEŞHİSİ" : "SELECTED BREAKPOINT & FAILURE DIAGNOSTIC"}
+                        </span>
+                        <div className="wd-title-row">
+                          <h3>{idx.nodes.get(activeAffected.id)?.label}</h3>
+                          <span className="err-code-pill large">{activeDiag.errorCode}</span>
+                          <span className="wd-stage-tag">{activeDiag.errorStage}</span>
+                        </div>
+                      </div>
+                      <div className="wd-actions">
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          onClick={() => onOpenInMap(activeAffected.id)}
+                        >
+                          {s.showInMap}
+                        </button>
+                        {activeAffected.id !== target.id && idx.nodes.get(activeAffected.id)?.kind !== "file" && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              setInspectedWaveId(null);
+                              onSelect(activeAffected.id);
+                            }}
+                          >
+                            {tr ? "Bu Bileşeni Hedef Yap ↻" : "Simulate From Here ↻"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="wd-chain-bar">
+                      <span className="wd-chain-label">
+                        {tr ? "Kırılma Yayılım Yolu:" : "Causal Breakage Path:"}
+                      </span>
+                      <div className="wd-chain-steps">
+                        {activeDiag.chain.map((cn, ci) => (
+                          <span key={cn.id} className="wd-step-wrap">
+                            {ci > 0 && <span className="wd-arrow">→</span>}
+                            <button
+                              type="button"
+                              className={
+                                ci === 0
+                                  ? "wd-step-pill root"
+                                  : ci === activeDiag.chain.length - 1
+                                    ? "wd-step-pill hit"
+                                    : "wd-step-pill"
+                              }
+                              onClick={() => onOpenInMap(cn.id)}
+                            >
+                              <LayerDot colors={colors} layer={cn.layer} kind={cn.kind} />
+                              <span>{cn.label}</span>
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="wd-grid">
+                      <div className="wd-explain-col">
+                        <div className="wd-box danger">
+                          <div className="wd-box-label">
+                            {tr ? "Olası Hata Kodu & Konsol Önizlemesi" : "Predicted Error Code & Console Output"}
+                          </div>
+                          <pre className="wd-error-console">{activeDiag.consoleTrace}</pre>
+                        </div>
+
+                        <div className="wd-two-cards">
+                          <div className="wd-box">
+                            <div className="wd-box-label">
+                              {tr ? "Neden Bu Hata Yaşanır?" : "Why Does This Break?"}
+                            </div>
+                            <p>{activeDiag.whatHappens}</p>
+                          </div>
+                          <div className="wd-box fix">
+                            <div className="wd-box-label">
+                              {tr ? "Nasıl Önlenir / Düzeltilir?" : "How to Prevent / Fix"}
+                            </div>
+                            <p>{activeDiag.howToFix}</p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="wd-code-col">
+                        <div className="wd-code-head">
+                          <div className="seg">
+                            <button
+                              type="button"
+                              className={codeTab === "affected" ? "on" : ""}
+                              onClick={() => setCodeTab("affected")}
+                            >
+                              {tr ? "Kırılan Kod (Etkilenen Satır)" : "Affected Code (Breakpoint)"}
+                            </button>
+                            <button
+                              type="button"
+                              className={codeTab === "target" ? "on" : ""}
+                              onClick={() => setCodeTab("target")}
+                            >
+                              {tr ? `Değiştirilen Hedef (${target.label})` : `Modified Target (${target.label})`}
+                            </button>
+                          </div>
+                          {(() => {
+                            const activeSnip =
+                              codeTab === "affected" ? snippets[activeAffected.id] : snippets[target.id];
+                            return activeSnip ? (
+                              <span className="mono muted small">
+                                {activeSnip.file} · {s.linesLabel} {activeSnip.start}–{activeSnip.end}
+                              </span>
+                            ) : null;
+                          })()}
+                        </div>
+
+                        {(() => {
+                          const activeSnip =
+                            codeTab === "affected" ? snippets[activeAffected.id] : snippets[target.id];
+                          if (!activeSnip) {
+                            return <div className="empty-note">{s.noSource}</div>;
+                          }
+                          return (
+                            <pre className="code-block wd-code-block">
+                              {activeSnip.code.split("\n").map((line, i) => {
+                                const ln = activeSnip.start + i;
+                                const isHit = codeTab === "affected" && activeDiag.hitLines.has(ln);
+                                return (
+                                  <div key={i} className={isHit ? "code-line hit-line" : "code-line"}>
+                                    <span className="ln">{ln}</span>
+                                    <span>{line}</span>
+                                    {isHit && (
+                                      <span className="hit-line-badge">
+                                        {tr ? "← Kırılma Satırı" : "← Breakpoint"}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </pre>
+                          );
+                        })()}
+                      </div>
+                    </div>
                   </div>
-                ))}
+                )}
               </div>
             )}
           </div>

@@ -2741,6 +2741,330 @@ code,
   font-size: 10.5px;
 }
 
+/* ======================== WAVE DIAGNOSTICS, ERROR CONSOLE & LIVE CODE ======================== */
+
+.waves-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.wave-toggle-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.wave-col-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+  margin-top: 2px;
+}
+
+.sim-waves-and-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.wc-toprow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.err-code-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(229, 83, 75, 0.13);
+  border: 1px solid rgba(229, 83, 75, 0.38);
+  color: #fca5a5;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.err-code-pill.large {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.wc-chain {
+  margin: 6px 0;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.wc-chain-end {
+  color: #fde68a;
+}
+
+.wc-headline {
+  margin: 5px 0 3px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.38;
+}
+
+.wave-card.active-diag {
+  border-color: #e5954b;
+  background: linear-gradient(180deg, rgba(229, 149, 75, 0.11), var(--bg-elevated));
+  box-shadow: 0 0 0 1px rgba(229, 149, 75, 0.45), 0 10px 24px rgba(0, 0, 0, 0.35);
+}
+
+.wave-diag-panel {
+  padding: 18px 20px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.4);
+}
+
+.wd-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.wd-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.wd-title-row h3 {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 16px;
+}
+
+.wd-stage-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.wd-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wd-chain-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+.wd-chain-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.wd-chain-steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.wd-step-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wd-arrow {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.wd-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.wd-step-pill:hover {
+  border-color: var(--border-strong);
+}
+
+.wd-step-pill.root {
+  border-color: rgba(82, 153, 229, 0.45);
+  background: rgba(82, 153, 229, 0.1);
+}
+
+.wd-step-pill.hit {
+  border-color: rgba(229, 149, 75, 0.6);
+  background: rgba(229, 149, 75, 0.14);
+  color: #fde8d7;
+}
+
+.wd-grid {
+  display: grid;
+  grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.15fr);
+  gap: 16px;
+  align-items: stretch;
+}
+
+@media (max-width: 1180px) {
+  .wd-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wd-explain-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.wd-two-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.wd-box {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.wd-box.danger {
+  border-color: rgba(229, 83, 75, 0.35);
+  background: rgba(229, 83, 75, 0.05);
+}
+
+.wd-box.fix {
+  border-color: rgba(47, 179, 159, 0.35);
+  background: rgba(47, 179, 159, 0.05);
+}
+
+.wd-box-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.wd-box.danger .wd-box-label {
+  color: #fca5a5;
+}
+
+.wd-box.fix .wd-box-label {
+  color: #6ee7b7;
+}
+
+.wd-box p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.52;
+  color: var(--text);
+}
+
+.wd-error-console {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #0b0809;
+  border: 1px solid rgba(229, 83, 75, 0.28);
+  color: #fecaca;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.wd-code-col {
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  min-height: 310px;
+}
+
+.wd-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+}
+
+.wd-code-block {
+  max-height: 390px;
+}
+
+.code-line.hit-line {
+  background: rgba(229, 83, 75, 0.16);
+  border-left: 3px solid #e5534b;
+  padding-left: 11px;
+  color: #fff1f2;
+}
+
+.hit-line-badge {
+  margin-left: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(229, 83, 75, 0.28);
+  color: #fecaca;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
 /* Keep the topbar on one line down to the desktop window's 1024px minimum */
 @media (max-width: 1500px) {
   .topbar-right .btn-label {
